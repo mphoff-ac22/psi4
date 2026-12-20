@@ -33,6 +33,9 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+#ifdef USING_LAPACK_MKL
+#include <mkl.h>
+#endif
 
 #include "psi4/libmints/wavefunction.h"
 #include "psi4/liboptions/liboptions.h"
@@ -148,8 +151,8 @@ PsiReturnType CoupledCluster::lowmemory_triples() {
             return Failure;
         }
 
-        int64_t mem_leftover = memory - min_memory_reqd;
-        auto extra_threads = (int)(mem_leftover / 5L * ooo);
+        long int mem_leftover = memory - min_memory_reqd;
+        auto extra_threads = (int)(mem_leftover / (8L * 5L * ooo));
         nthreads = 1 + extra_threads;
         outfile->Printf("        Attempting to proceed with %d threads\n", nthreads);
     }
@@ -242,6 +245,7 @@ PsiReturnType CoupledCluster::lowmemory_triples() {
     }
 
     if (threaded) {
+        ScopedBlasSingleThread blas_guard;
 #pragma omp parallel for schedule(dynamic) num_threads(nthreads)
         for (int64_t ind = 0; ind < nabc; ind++) {
             int a = abc[ind][0];

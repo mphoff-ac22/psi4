@@ -32,6 +32,11 @@
 #include "psi4/libpsio/psio.h"
 #include "psi4/libmints/typedefs.h"
 #include "psi4/libciomr/libciomr.h"
+#ifdef USING_LAPACK_MKL
+#include <mkl.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 #define index2(i, j) ((i > j) ? ((i * (i + 1) / 2) + j) : ((j * (j + 1) / 2) + i))
 #define index4(i, j, k, l) index2(index2(i, j), index2(k, l))
@@ -46,6 +51,53 @@ namespace psi {
 class PSIO;
 
 namespace dfoccwave {
+
+// Portable RAII guard that pins BLAS to 1 thread across outer OpenMP regions (MKL + OpenBLAS + BLIS).
+struct ScopedBlasSingleThread {
+    int prev_mkl = 1;
+    int prev_ob = 0;
+    long prev_blis = 0;
+    using ob_get_t = int (*)();
+    using ob_set_t = void (*)(int);
+    using blis_get_t = long (*)();
+    using blis_set_t = void (*)(long);
+    ob_set_t ob_set = nullptr;
+    blis_set_t blis_set = nullptr;
+
+    ScopedBlasSingleThread() {
+#ifdef USING_LAPACK_MKL
+        prev_mkl = mkl_get_max_threads();
+        mkl_set_num_threads(1);
+#elif defined(__unix__) || defined(__APPLE__)
+        static ob_get_t s_ob_get = reinterpret_cast<ob_get_t>(dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
+        static ob_set_t s_ob_set = reinterpret_cast<ob_set_t>(dlsym(RTLD_DEFAULT, "openblas_set_num_threads"));
+        static blis_get_t s_blis_get = reinterpret_cast<blis_get_t>(dlsym(RTLD_DEFAULT, "bli_thread_get_num_threads"));
+        static blis_set_t s_blis_set = reinterpret_cast<blis_set_t>(dlsym(RTLD_DEFAULT, "bli_thread_set_num_threads"));
+        if (s_ob_get && s_ob_set) {
+            prev_ob = s_ob_get();
+            if (prev_ob > 1) {
+                s_ob_set(1);
+                ob_set = s_ob_set;
+            }
+        }
+        if (s_blis_get && s_blis_set) {
+            prev_blis = s_blis_get();
+            if (prev_blis > 1) {
+                s_blis_set(1);
+                blis_set = s_blis_set;
+            }
+        }
+#endif
+    }
+    ~ScopedBlasSingleThread() {
+#ifdef USING_LAPACK_MKL
+        mkl_set_num_threads(prev_mkl);
+#elif defined(__unix__) || defined(__APPLE__)
+        if (ob_set) ob_set(prev_ob);
+        if (blis_set) blis_set(prev_blis);
+#endif
+    }
+};
 
 class Tensor1d;
 class Tensor2d;
@@ -155,6 +207,11 @@ class Tensor2d {
 
     void init(std::string name, int d1, int d2);
     void init(int d1, int d2);
+    double **pointer() { return A2d_; }
+    double *data() { return (A2d_ != nullptr ? A2d_[0] : nullptr); }
+    const double *data() const { return (A2d_ != nullptr ? A2d_[0] : nullptr); }
+    static void clear_runtime_caches();
+    static void clear_slab_pool();
     void memalloc();
     void zero();
     void zero_diagonal();

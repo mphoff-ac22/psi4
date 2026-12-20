@@ -56,15 +56,26 @@ void DFOCC::ccsd_iterations() {
     conver = 1;  // Assuming that the iterations will converge
     Eccsd_old = Eccsd;
 
-    // DIIS
+    // DIIS (use fast OpenMP in-core DIIS when vectors fit in <= 25% of memory, else DIISManager OnDisk)
+    ccsd_fast_diis_.clear();
     if (do_diis_ == 1) {
         if (reference_ == "RESTRICTED") {
-            Matrix T2("T2", naoccA * navirA, naoccA * navirA);
-            Matrix T1("T1", naoccA, navirA);
-            ccsdDiisManager = std::make_shared<DIISManager>(
-                cc_maxdiis_, "CCSD DIIS T Amps", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
-            ccsdDiisManager->set_error_vector_size(T2, T1);
-            ccsdDiisManager->set_vector_size(T2, T1);
+            const size_t ov = static_cast<size_t>(naoccA) * navirA;
+            const size_t n_t2 = ov * ov;
+            const size_t n_t1 = ov;
+            const double diis_mb = 2.0 * cc_maxdiis_ * static_cast<double>(n_t2 + n_t1) * sizeof(double) /
+                                   (1024.0 * 1024.0);
+            if (diis_mb <= 0.25 * memory_mb) {
+                ccsd_fast_diis_.init(cc_maxdiis_, n_t2, n_t1);
+            } else {
+                Matrix T2("T2", naoccA * navirA, naoccA * navirA);
+                Matrix T1("T1", naoccA, navirA);
+                ccsdDiisManager = std::make_shared<DIISManager>(
+                    cc_maxdiis_, "CCSD DIIS T Amps", DIISManager::RemovalPolicy::LargestError,
+                    DIISManager::StoragePolicy::OnDisk);
+                ccsdDiisManager->set_error_vector_size(T2, T1);
+                ccsdDiisManager->set_vector_size(T2, T1);
+            }
         }
         else if (reference_ == "UNRESTRICTED") {
             //=== BEGIN DFUCCSD ===
@@ -73,14 +84,36 @@ void DFOCC::ccsd_iterations() {
             Matrix T2AB("T2AB", naoccA * naoccB, navirA * navirB);
             Matrix T1A("T1A", naoccA, navirA);
             Matrix T1B("T1B", naoccB, navirB);
+            const double diis_mb =
+                2.0 * cc_maxdiis_ *
+                (static_cast<double>(ntri_anti_ijAA) * ntri_anti_abAA +
+                 static_cast<double>(ntri_anti_ijBB) * ntri_anti_abBB +
+                 static_cast<double>(naoccA) * naoccB * navirA * navirB) *
+                sizeof(double) / (1024.0 * 1024.0);
+            auto policy = (diis_mb <= 0.25 * memory_mb) ? DIISManager::StoragePolicy::InCore
+                                                        : DIISManager::StoragePolicy::OnDisk;
 
             ccsdDiisManager = std::make_shared<DIISManager>(
-                cc_maxdiis_, "CCSD DIIS T Amps", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
+                cc_maxdiis_, "CCSD DIIS T Amps", DIISManager::RemovalPolicy::LargestError, policy);
             ccsdDiisManager->set_error_vector_size(T2AA, T2BB, T2AB, T1A, T1B);
             ccsdDiisManager->set_vector_size(T2AA, T2BB, T2AB, T1A, T1B);
             //=== END DFUCCSD ===
         }
     }  // if diis true
+
+    // Precompute constant (IA|JB) ONCE via C_DSYRK for RHF CCSD iterations
+    if (reference_ == "RESTRICTED" && df_ints_incore && bQiaA) {
+        const long int ov = static_cast<long int>(naoccA) * navirA;
+        J_iajb_cache_ = std::make_shared<Tensor2d>("Cached (IA|JB)", naoccA, navirA, naoccA, navirA);
+        double *dst = J_iajb_cache_->pointer()[0];
+        C_DSYRK('U', 'T', ov, nQ, 1.0, bQiaA->pointer()[0], ov, 0.0, dst, ov);
+#pragma omp parallel for schedule(static)
+        for (long int p = 0; p < ov; ++p) {
+            for (long int q = p + 1; q < ov; ++q) {
+                dst[q * ov + p] = dst[p * ov + q];
+            }
+        }
+    }
 
     // head of loop
     do {
@@ -143,7 +176,42 @@ void DFOCC::ccsd_iterations() {
     } while (std::fabs(DE) >= tol_Eod || rms_t2 >= tol_t2 || rms_t1 >= tol_t2);
 
     // delete
-    if (do_diis_ == 1) ccsdDiisManager->delete_diis_file();
+    if (do_diis_ == 1) {
+        if (ccsd_fast_diis_.enabled)
+            ccsd_fast_diis_.clear();
+        else if (ccsdDiisManager)
+            ccsdDiisManager->delete_diis_file();
+    }
+
+    // Free iteration-invariant CCSD caches before (T) (keep for CCSDL if gradient/lambda and memory permits)
+    const bool need_lambda = (dertype == "FIRST" || cc_lambda_ == "TRUE" || ekt_ip_ == "TRUE");
+    if (!need_lambda) {
+        J_iajb_cache_.reset();
+    }
+    J_abef_cache_.reset();
+    J_abef_AA_cache_.reset();
+    J_abef_BB_cache_.reset();
+    Vs_amef_cache_.reset();
+    Va_amef_cache_.reset();
+    Vs_amef_cache_size_ = 0;
+    wijam_cache_tried_ = false;
+    if (!need_lambda || (Vpm_abef_cache_size_ * sizeof(double) > static_cast<size_t>(0.35 * static_cast<double>(memory)))) {
+        Vpm_abef_cache_.reset();
+        Vpm_abef_cache_size_ = 0;
+        Vp_abef_diag_.clear();
+        Vp_abef_diag_.shrink_to_fit();
+        Vm_abef_diag_.clear();
+        Vm_abef_diag_.shrink_to_fit();
+        vpm_tp_buf_.clear();
+        vpm_tp_buf_.shrink_to_fit();
+        vpm_tm_buf_.clear();
+        vpm_tm_buf_.shrink_to_fit();
+        vpm_s_buf_.clear();
+        vpm_s_buf_.shrink_to_fit();
+        vpm_a_buf_.clear();
+        vpm_a_buf_.shrink_to_fit();
+    }
+    Tensor2d::clear_slab_pool();
 
     // Mem alloc for DF ints
     if (df_ints_incore && cc_lambda_ == "FALSE") {

@@ -27,9 +27,23 @@
  */
 
 // Latest revision on April 38, 2013.
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <cmath>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+#ifdef USING_LAPACK_MKL
+#include <mkl.h>
+#endif
+#include "psi4/psifiles.h"
+#include "psi4/libpsi4util/process.h"
 #include "psi4/libqt/qt.h"
 #include "psi4/libciomr/libciomr.h"
 #include "psi4/libpsio/psio.hpp"
@@ -42,6 +56,291 @@
 
 namespace psi {
 namespace dfoccwave {
+
+namespace {
+// Adaptive BLAS thread capping for small/medium GEMMs to avoid 64/128-thread
+// cross-socket barrier & futex overhead on tiny o x o x v contractions (MKL + OpenBLAS + BLIS).
+struct ScopedAdaptiveMklThreads {
+    bool active = false;
+    int prev_ob = 0;
+    long prev_blis = 0;
+    using ob_get_t = int (*)();
+    using ob_set_t = void (*)(int);
+    using blis_get_t = long (*)();
+    using blis_set_t = void (*)(long);
+    ob_set_t ob_set = nullptr;
+    blis_set_t blis_set = nullptr;
+
+    ScopedAdaptiveMklThreads(size_t m, size_t n, size_t k) {
+#ifdef _OPENMP
+        if (omp_in_parallel()) return;
+#endif
+        const double ops = 2.0 * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k);
+#ifdef USING_LAPACK_MKL
+        const int max_t = mkl_get_max_threads();
+        if (max_t <= 1) return;
+        int target = max_t;
+        if (ops < 2.0e6) {
+            target = 1;
+        } else if (ops < 1.6e7) {
+            target = std::min(max_t, 4);
+        } else if (ops < 1.0e8) {
+            target = std::min(max_t, 16);
+        }
+        if (target < max_t) {
+            mkl_set_num_threads_local(target);
+            active = true;
+        }
+#elif defined(__unix__) || defined(__APPLE__)
+        static ob_get_t s_ob_get = reinterpret_cast<ob_get_t>(dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
+        static ob_set_t s_ob_set = reinterpret_cast<ob_set_t>(dlsym(RTLD_DEFAULT, "openblas_set_num_threads"));
+        static blis_get_t s_blis_get = reinterpret_cast<blis_get_t>(dlsym(RTLD_DEFAULT, "bli_thread_get_num_threads"));
+        static blis_set_t s_blis_set = reinterpret_cast<blis_set_t>(dlsym(RTLD_DEFAULT, "bli_thread_set_num_threads"));
+        if (s_ob_get && s_ob_set) {
+            const int max_t = s_ob_get();
+            if (max_t > 1) {
+                int target = (ops < 2.0e6) ? 1 : ((ops < 1.6e7) ? std::min(max_t, 4) : ((ops < 1.0e8) ? std::min(max_t, 16) : max_t));
+                if (target < max_t) {
+                    prev_ob = max_t;
+                    s_ob_set(target);
+                    ob_set = s_ob_set;
+                }
+            }
+        } else if (s_blis_get && s_blis_set) {
+            const long max_t = s_blis_get();
+            if (max_t > 1) {
+                long target = (ops < 2.0e6) ? 1L : ((ops < 1.6e7) ? std::min(max_t, 4L) : ((ops < 1.0e8) ? std::min(max_t, 16L) : max_t));
+                if (target < max_t) {
+                    prev_blis = max_t;
+                    s_blis_set(target);
+                    blis_set = s_blis_set;
+                }
+            }
+        }
+#else
+        (void)ops;
+#endif
+    }
+    ~ScopedAdaptiveMklThreads() {
+#ifdef USING_LAPACK_MKL
+        if (active) mkl_set_num_threads_local(0);
+#elif defined(__unix__) || defined(__APPLE__)
+        if (ob_set) ob_set(prev_ob);
+        if (blis_set) blis_set(prev_blis);
+#endif
+    }
+};
+
+// Bounded recycled slab pool for large Tensor2d allocations (>= 1 MiB) to eliminate
+// repeated Linux mmap/munmap 64-core TLB shootdowns and serial NUMA-0 page faults.
+struct TensorSlabPool {
+    std::mutex mtx;
+    std::vector<std::pair<size_t, double *>> slabs;
+    size_t total_bytes = 0;
+
+    static constexpr size_t kMinElems = 131072UL;  // 1 MiB
+    static constexpr size_t kMaxSlabs = 32UL;
+
+    double **alloc_2d(int nrow, int ncol) {
+        if (nrow <= 0 || ncol <= 0) return nullptr;
+        const size_t n = static_cast<size_t>(nrow) * static_cast<size_t>(ncol);
+        double *data = nullptr;
+        if (n >= kMinElems) {
+            std::lock_guard<std::mutex> lk(mtx);
+            for (size_t i = 0; i < slabs.size(); ++i) {
+                if (slabs[i].first == n) {
+                    data = slabs[i].second;
+                    total_bytes -= n * sizeof(double);
+                    slabs[i] = slabs.back();
+                    slabs.pop_back();
+                    break;
+                }
+            }
+        }
+        if (!data) {
+            data = new double[n];
+        }
+        // Parallel NUMA-interleaved zeroing for large tensors outside parallel regions
+        bool do_omp = (n >= kMinElems);
+#ifdef _OPENMP
+        if (omp_in_parallel()) do_omp = false;
+#endif
+        if (do_omp) {
+#pragma omp parallel for schedule(static, 65536)
+            for (size_t i = 0; i < n; ++i) data[i] = 0.0;
+        } else {
+            std::memset(data, 0, n * sizeof(double));
+        }
+        double **rows = new double *[nrow];
+        for (int r = 0; r < nrow; ++r) {
+            rows[r] = data + static_cast<size_t>(r) * static_cast<size_t>(ncol);
+        }
+        return rows;
+    }
+
+    void free_2d(double **rows, int nrow, int ncol) {
+        if (!rows) return;
+        double *data = rows[0];
+        delete[] rows;
+        const size_t n = static_cast<size_t>(std::max(0, nrow)) * static_cast<size_t>(std::max(0, ncol));
+        if (data && n >= kMinElems) {
+            const size_t bytes = n * sizeof(double);
+            const size_t max_bytes = static_cast<size_t>(0.12 * static_cast<double>(Process::environment.get_memory()));
+            std::lock_guard<std::mutex> lk(mtx);
+            if (slabs.size() < kMaxSlabs && total_bytes + bytes <= max_bytes) {
+                slabs.push_back({n, data});
+                total_bytes += bytes;
+                return;
+            }
+        }
+        delete[] data;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx);
+        for (auto &kv : slabs) delete[] kv.second;
+        slabs.clear();
+        total_bytes = 0;
+    }
+};
+
+// Memory-budgeted in-core cache for PSIF_DFOCC_AMPS entries (strictly <= 20% of memory;
+// seamlessly spills to PSIO disk whenever an entry would exceed budget).
+struct AmpsRamCache {
+    struct Entry {
+        std::unique_ptr<double[]> data;
+        size_t elems = 0;
+        bool is_symm = false;
+    };
+    std::mutex mtx;
+    std::unordered_map<std::string, Entry> entries;
+    size_t total_bytes = 0;
+
+    bool store_full(const std::string &key, const double *src, size_t elems) {
+        const size_t bytes = elems * sizeof(double);
+        const size_t max_bytes = static_cast<size_t>(0.20 * static_cast<double>(Process::environment.get_memory()));
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = entries.find(key);
+        if (it != entries.end() && it->second.elems == elems) {
+            it->second.is_symm = false;
+            double *dst = it->second.data.get();
+            bool do_omp = (elems >= 131072UL);
+#ifdef _OPENMP
+            if (omp_in_parallel()) do_omp = false;
+#endif
+            if (do_omp) {
+#pragma omp parallel for schedule(static, 65536)
+                for (size_t i = 0; i < elems; ++i) dst[i] = src[i];
+            } else {
+                std::memcpy(dst, src, bytes);
+            }
+            return true;
+        }
+        if (it != entries.end()) {
+            total_bytes -= it->second.elems * sizeof(double);
+            entries.erase(it);
+        }
+        if (total_bytes + bytes > max_bytes) return false;
+        Entry e;
+        e.data.reset(new double[elems]);
+        e.elems = elems;
+        e.is_symm = false;
+        double *dst = e.data.get();
+        bool do_omp = (elems >= 131072UL);
+#ifdef _OPENMP
+        if (omp_in_parallel()) do_omp = false;
+#endif
+        if (do_omp) {
+#pragma omp parallel for schedule(static, 65536)
+            for (size_t i = 0; i < elems; ++i) dst[i] = src[i];
+        } else {
+            std::memcpy(dst, src, bytes);
+        }
+        total_bytes += bytes;
+        entries.emplace(key, std::move(e));
+        return true;
+    }
+
+    bool store_symm(const std::string &key, double **A2d, int dim1) {
+        const size_t elems = static_cast<size_t>(dim1) * static_cast<size_t>(dim1);
+        const size_t bytes = elems * sizeof(double);
+        const size_t max_bytes = static_cast<size_t>(0.20 * static_cast<double>(Process::environment.get_memory()));
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = entries.find(key);
+        double *dst = nullptr;
+        if (it != entries.end() && it->second.elems == elems) {
+            it->second.is_symm = true;
+            dst = it->second.data.get();
+        } else {
+            if (it != entries.end()) {
+                total_bytes -= it->second.elems * sizeof(double);
+                entries.erase(it);
+            }
+            if (total_bytes + bytes > max_bytes) return false;
+            Entry e;
+            e.data.reset(new double[elems]);
+            e.elems = elems;
+            e.is_symm = true;
+            dst = e.data.get();
+            total_bytes += bytes;
+            entries.emplace(key, std::move(e));
+        }
+        // Mirror lower triangle p >= q into both (p, q) and (q, p), matching write_symm + read_symm exactly
+#pragma omp parallel for schedule(static)
+        for (int p = 0; p < dim1; ++p) {
+            const double *src_p = A2d[p];
+            double *dst_p = dst + static_cast<size_t>(p) * dim1;
+            for (int q = 0; q <= p; ++q) {
+                const double val = src_p[q];
+                dst_p[q] = val;
+                dst[static_cast<size_t>(q) * dim1 + p] = val;
+            }
+        }
+        return true;
+    }
+
+    bool load(const std::string &key, double *dst, size_t elems) {
+        std::lock_guard<std::mutex> lk(mtx);
+        auto it = entries.find(key);
+        if (it == entries.end() || it->second.elems != elems) return false;
+        const double *src = it->second.data.get();
+        bool do_omp = (elems >= 131072UL);
+#ifdef _OPENMP
+        if (omp_in_parallel()) do_omp = false;
+#endif
+        if (do_omp) {
+#pragma omp parallel for schedule(static, 65536)
+            for (size_t i = 0; i < elems; ++i) dst[i] = src[i];
+        } else {
+            std::memcpy(dst, src, elems * sizeof(double));
+        }
+        return true;
+    }
+
+    void clear() {
+        std::lock_guard<std::mutex> lk(mtx);
+        entries.clear();
+        total_bytes = 0;
+    }
+};
+
+TensorSlabPool &slab_pool() {
+    static TensorSlabPool pool;
+    return pool;
+}
+
+AmpsRamCache &amps_cache() {
+    static AmpsRamCache cache;
+    return cache;
+}
+}  // namespace
+
+void Tensor2d::clear_runtime_caches() {
+    amps_cache().clear();
+    slab_pool().clear();
+}
+
+void Tensor2d::clear_slab_pool() { slab_pool().clear(); }
 
 /********************************************************************************************/
 /************************** 1d array ********************************************************/
@@ -531,8 +830,7 @@ Tensor2d::Tensor2d(std::string name, int d1, int d2, int d3, int d4) {
 
     // memalloc
     if (A2d_) release();
-    A2d_ = block_matrix(dim1_, dim2_);
-    zero();
+    A2d_ = slab_pool().alloc_2d(dim1_, dim2_);
 
     // row idx
     row_idx_ = init_int_matrix(d1_, d2_);
@@ -586,8 +884,7 @@ Tensor2d::Tensor2d(std::string name, int d1, int d2, int d3) {
 
     // memalloc
     if (A2d_) release();
-    A2d_ = block_matrix(dim1_, dim2_);
-    zero();
+    A2d_ = slab_pool().alloc_2d(dim1_, dim2_);
 
     // col idx
     col_idx_ = init_int_matrix(d2_, d3_);
@@ -611,14 +908,11 @@ Tensor2d::~Tensor2d() { release(); }  //
 
 void Tensor2d::memalloc() {
     if (A2d_) release();
-    A2d_ = block_matrix(dim1_, dim2_);
-    zero();
+    A2d_ = slab_pool().alloc_2d(dim1_, dim2_);
 }  //
 
 void Tensor2d::release() {
-    // if (!A2d_) return;
-    // free_block(A2d_);
-    if (A2d_) free_block(A2d_);
+    if (A2d_) slab_pool().free_2d(A2d_, dim1_, dim2_);
     if (row_idx_) free_int_matrix(row_idx_);
     if (col_idx_) free_int_matrix(col_idx_);
     if (row2d1_) delete[] row2d1_;
@@ -636,21 +930,35 @@ void Tensor2d::release() {
 }  //
 
 void Tensor2d::init(int d1, int d2) {
+    if (A2d_) release();
     dim1_ = d1;
     dim2_ = d2;
-    if (A2d_) release();
-    A2d_ = block_matrix(dim1_, dim2_);
+    A2d_ = slab_pool().alloc_2d(dim1_, dim2_);
 }  //
 
 void Tensor2d::init(std::string name, int d1, int d2) {
+    if (A2d_) release();
     dim1_ = d1;
     dim2_ = d2;
     name_ = name;
-    if (A2d_) release();
-    A2d_ = block_matrix(dim1_, dim2_);
+    A2d_ = slab_pool().alloc_2d(dim1_, dim2_);
 }  //
 
-void Tensor2d::zero() { memset(A2d_[0], 0, sizeof(double) * dim1_ * dim2_); }  //
+void Tensor2d::zero() {
+    if (!A2d_) return;
+    const size_t n = static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_);
+    bool do_omp = (n >= 131072UL);
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_omp = false;
+#endif
+    if (do_omp) {
+        double *p = A2d_[0];
+#pragma omp parallel for schedule(static, 65536)
+        for (size_t i = 0; i < n; ++i) p[i] = 0.0;
+    } else {
+        memset(A2d_[0], 0, sizeof(double) * n);
+    }
+}  //
 
 void Tensor2d::zero_diagonal() {
     if (dim1_ == dim2_) {
@@ -869,6 +1177,7 @@ void Tensor2d::gemm(bool transa, bool transb, const SharedTensor2d &a, const Sha
     }
 
     if (m && n && k) {
+        ScopedAdaptiveMklThreads mkl_guard(static_cast<size_t>(m), static_cast<size_t>(n), static_cast<size_t>(k));
         C_DGEMM(ta, tb, m, n, k, alpha, &(a->A2d_[0][0]), nca, &(b->A2d_[0][0]), ncb, beta, &(A2d_[0][0]), ncc);
     }
 }  //
@@ -884,6 +1193,7 @@ void Tensor2d::contract(bool transa, bool transb, int m, int n, int k, const Sha
     ldc = n;
 
     if (m && n && k) {
+        ScopedAdaptiveMklThreads mkl_guard(static_cast<size_t>(m), static_cast<size_t>(n), static_cast<size_t>(k));
         C_DGEMM(ta, tb, m, n, k, alpha, &(a->A2d_[0][0]), lda, &(b->A2d_[0][0]), ldb, beta, &(A2d_[0][0]), ldc);
     }
 }  //
@@ -899,6 +1209,7 @@ void Tensor2d::contract(bool transa, bool transb, int m, int n, int k, const Sha
     ldc = n;
 
     if (m && n && k) {
+        ScopedAdaptiveMklThreads mkl_guard(static_cast<size_t>(m), static_cast<size_t>(n), static_cast<size_t>(k));
         C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[0] + start_a, lda, b->A2d_[0] + start_b, ldb, beta, A2d_[0], ldc);
     }
 }  //
@@ -914,6 +1225,7 @@ void Tensor2d::contract(bool transa, bool transb, int m, int n, int k, const Sha
     ldc = n;
 
     if (m && n && k) {
+        ScopedAdaptiveMklThreads mkl_guard(static_cast<size_t>(m), static_cast<size_t>(n), static_cast<size_t>(k));
         C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[0] + start_a, lda, b->A2d_[0] + start_b, ldb, beta, A2d_[0] + start_c,
                 ldc);
     }
@@ -950,9 +1262,19 @@ void Tensor2d::contract323(bool transa, bool transb, int m, int n, const SharedT
     }
 
     if (m && n && k) {
-#pragma omp parallel for
-        for (int Q = 0; Q < dim1_; Q++) {
-            C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[Q], nca, b->A2d_[0], ncb, beta, A2d_[Q], ncc);
+        ScopedBlasSingleThread blas_guard;
+#pragma omp parallel
+        {
+#ifdef USING_LAPACK_MKL
+            mkl_set_num_threads_local(1);
+#endif
+#pragma omp for schedule(static)
+            for (int Q = 0; Q < dim1_; Q++) {
+                C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[Q], nca, b->A2d_[0], ncb, beta, A2d_[Q], ncc);
+            }
+#ifdef USING_LAPACK_MKL
+            mkl_set_num_threads_local(0);
+#endif
         }
     }
 }  //
@@ -988,9 +1310,19 @@ void Tensor2d::contract233(bool transa, bool transb, int m, int n, const SharedT
     }
 
     if (m && n && k) {
-#pragma omp parallel for
-        for (int Q = 0; Q < dim1_; Q++) {
-            C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[0], lda, b->A2d_[Q], ldb, beta, A2d_[Q], ldc);
+        ScopedBlasSingleThread blas_guard;
+#pragma omp parallel
+        {
+#ifdef USING_LAPACK_MKL
+            mkl_set_num_threads_local(1);
+#endif
+#pragma omp for schedule(static)
+            for (int Q = 0; Q < dim1_; Q++) {
+                C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[0], lda, b->A2d_[Q], ldb, beta, A2d_[Q], ldc);
+            }
+#ifdef USING_LAPACK_MKL
+            mkl_set_num_threads_local(0);
+#endif
         }
     }
 }  //
@@ -1027,9 +1359,33 @@ void Tensor2d::contract332(bool transa, bool transb, int k, const SharedTensor2d
     }
 
     if (m && n && k) {
-        //#pragma omp parallel for
-        for (int Q = 0; Q < a->dim1(); Q++) {
-            C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[Q], nca, b->A2d_[Q], ncb, beta, A2d_[0], ncc);
+        const int nQ_dim = a->dim1();
+        if (beta == 1.0 && nQ_dim > 1) {
+            const size_t mn = static_cast<size_t>(m) * static_cast<size_t>(n);
+            ScopedBlasSingleThread blas_guard;
+#pragma omp parallel
+            {
+#ifdef USING_LAPACK_MKL
+                mkl_set_num_threads_local(1);
+#endif
+                std::vector<double> c_loc(mn, 0.0);
+#pragma omp for schedule(static)
+                for (int Q = 0; Q < nQ_dim; Q++) {
+                    C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[Q], nca, b->A2d_[Q], ncb, 1.0, c_loc.data(), ncc);
+                }
+#pragma omp critical
+                {
+                    C_DAXPY(mn, 1.0, c_loc.data(), 1, A2d_[0], 1);
+                }
+#ifdef USING_LAPACK_MKL
+                mkl_set_num_threads_local(0);
+#endif
+            }
+        } else {
+            ScopedAdaptiveMklThreads mkl_guard(static_cast<size_t>(m), static_cast<size_t>(n), static_cast<size_t>(k));
+            for (int Q = 0; Q < nQ_dim; Q++) {
+                C_DGEMM(ta, tb, m, n, k, alpha, a->A2d_[Q], nca, b->A2d_[Q], ncb, beta, A2d_[0], ncc);
+            }
         }
     }
 }  //
@@ -1576,13 +1932,35 @@ void Tensor2d::subtract(const SharedTensor2d &a) {
 void Tensor2d::subtract(int i, int j, double value) { A2d_[i][j] -= value; }  //
 
 void Tensor2d::axpy(double **a, double alpha) {
-    size_t length = (size_t)dim1_ * (size_t)dim2_;
-    C_DAXPY(length, alpha, a[0], 1, A2d_[0], 1);
+    const size_t length = static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_);
+    bool do_omp = (length >= 131072UL);
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_omp = false;
+#endif
+    if (do_omp) {
+        const double *src = a[0];
+        double *dst = A2d_[0];
+#pragma omp parallel for schedule(static, 65536)
+        for (size_t i = 0; i < length; ++i) dst[i] += alpha * src[i];
+    } else {
+        C_DAXPY(length, alpha, a[0], 1, A2d_[0], 1);
+    }
 }  //
 
 void Tensor2d::axpy(const SharedTensor2d &a, double alpha) {
-    size_t length = (size_t)dim1_ * (size_t)dim2_;
-    C_DAXPY(length, alpha, a->A2d_[0], 1, A2d_[0], 1);
+    const size_t length = static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_);
+    bool do_omp = (length >= 131072UL);
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_omp = false;
+#endif
+    if (do_omp) {
+        const double *src = a->A2d_[0];
+        double *dst = A2d_[0];
+#pragma omp parallel for schedule(static, 65536)
+        for (size_t i = 0; i < length; ++i) dst[i] += alpha * src[i];
+    } else {
+        C_DAXPY(length, alpha, a->A2d_[0], 1, A2d_[0], 1);
+    }
 }  //
 
 void Tensor2d::axpy(size_t length, int inc_a, const SharedTensor2d &a, int inc_2d, double alpha) {
@@ -1652,11 +2030,19 @@ void Tensor2d::trans(double **A) {
 }  //
 
 void Tensor2d::copy(double **a) {
-    // size_t size = dim1_ * dim2_ * sizeof(double);
-    // if (size) memcpy(&(A2d_[0][0]), &(a[0][0]), size);
-    size_t length;
-    length = (size_t)dim1_ * (size_t)dim2_;
-    C_DCOPY(length, a[0], 1, A2d_[0], 1);
+    const size_t length = static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_);
+    bool do_omp = (length >= 131072UL);
+#ifdef _OPENMP
+    if (omp_in_parallel()) do_omp = false;
+#endif
+    if (do_omp) {
+        const double *src = a[0];
+        double *dst = A2d_[0];
+#pragma omp parallel for schedule(static, 65536)
+        for (size_t i = 0; i < length; ++i) dst[i] = src[i];
+    } else {
+        C_DCOPY(length, a[0], 1, A2d_[0], 1);
+    }
 }
 
 void Tensor2d::copy(const SharedTensor2d &Adum) {
@@ -1672,11 +2058,20 @@ void Tensor2d::copy(const SharedTensor2d &Adum) {
     }
 
     // If matrices are in the same size
-    size_t length;
-    length = (size_t)dim1_ * (size_t)dim2_;
+    const size_t length = static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_);
     if (dim1_ != 0 && dim2_ != 0) {
-        // memcpy(A2d_[0], Adum->A2d_[0], dim1_ * dim2_ * sizeof(double));
-        C_DCOPY(length, Adum->A2d_[0], 1, A2d_[0], 1);
+        bool do_omp = (length >= 131072UL);
+#ifdef _OPENMP
+        if (omp_in_parallel()) do_omp = false;
+#endif
+        if (do_omp) {
+            const double *src = Adum->A2d_[0];
+            double *dst = A2d_[0];
+#pragma omp parallel for schedule(static, 65536)
+            for (size_t i = 0; i < length; ++i) dst[i] = src[i];
+        } else {
+            C_DCOPY(length, Adum->A2d_[0], 1, A2d_[0], 1);
+        }
     }
 }  //
 
@@ -1863,13 +2258,18 @@ double Tensor2d::vector_dot(const SharedTensor2d &rhs) {
 }  //
 
 void Tensor2d::write(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
+    if (fileno == PSIF_DFOCC_AMPS &&
+        amps_cache().store_full(name_, A2d_[0], static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_))) {
+        return;
+    }
     // Check to see if the file is open
     bool already_open = false;
     if (psio->open_check(fileno))
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->write_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0], sizeof(double) * dim1_ * dim2_);
+    psio->write_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0],
+                      sizeof(double) * static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_));
     if (!already_open) psio->close(fileno, 1);  // Close and keep
 }  //
 
@@ -1886,13 +2286,18 @@ void Tensor2d::write(std::shared_ptr<psi::PSIO> psio, size_t fileno, psio_addres
 }  //
 
 void Tensor2d::write(psi::PSIO *const psio, size_t fileno) {
+    if (fileno == PSIF_DFOCC_AMPS &&
+        amps_cache().store_full(name_, A2d_[0], static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_))) {
+        return;
+    }
     // Check to see if the file is open
     bool already_open = false;
     if (psio->open_check(fileno))
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->write_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0], sizeof(double) * dim1_ * dim2_);
+    psio->write_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0],
+                      sizeof(double) * static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_));
     if (!already_open) psio->close(fileno, 1);  // Close and keep
 }  //
 
@@ -1915,13 +2320,18 @@ void Tensor2d::write(psi::PSIO &psio, size_t fileno, psio_address start, psio_ad
 }  //
 
 void Tensor2d::write(std::shared_ptr<psi::PSIO> psio, const std::string &filename, size_t fileno) {
+    if (fileno == PSIF_DFOCC_AMPS &&
+        amps_cache().store_full(filename, A2d_[0], static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_))) {
+        return;
+    }
     // Check to see if the file is open
     bool already_open = false;
     if (psio->open_check(fileno))
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->write_entry(fileno, const_cast<char *>(filename.c_str()), (char *)A2d_[0], sizeof(double) * dim1_ * dim2_);
+    psio->write_entry(fileno, const_cast<char *>(filename.c_str()), (char *)A2d_[0],
+                      sizeof(double) * static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_));
     if (!already_open) psio->close(fileno, 1);  // Close and keep
 }  //
 
@@ -2010,15 +2420,16 @@ void Tensor2d::write(std::shared_ptr<psi::PSIO> psio, const std::string &filenam
 }  //
 
 void Tensor2d::write_symm(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
+    if (fileno == PSIF_DFOCC_AMPS && dim1_ == dim2_ && amps_cache().store_symm(name_, A2d_, dim1_)) {
+        return;
+    }
     // Form Lower triangular part
-    int ntri_col = 0.5 * dim1_ * (dim1_ + 1);
-    SharedTensor1d temp = std::make_shared<Tensor1d>("temp", ntri_col);
-#pragma omp parallel for
+    const size_t ntri_col = static_cast<size_t>(dim1_) * (static_cast<size_t>(dim1_) + 1UL) / 2UL;
+    std::unique_ptr<double[]> temp(new double[ntri_col]);
+#pragma omp parallel for schedule(static)
     for (int p = 0; p < dim1_; p++) {
-        for (int q = 0; q <= p; q++) {
-            int pq = index2(p, q);
-            temp->set(pq, A2d_[p][q]);
-        }
+        const size_t row_off = static_cast<size_t>(p) * (static_cast<size_t>(p) + 1UL) / 2UL;
+        std::memcpy(temp.get() + row_off, A2d_[p], static_cast<size_t>(p + 1) * sizeof(double));
     }
 
     // Check to see if the file is open
@@ -2027,10 +2438,9 @@ void Tensor2d::write_symm(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->write_entry(fileno, const_cast<char *>(name_.c_str()), (char *)&(temp->A1d_[0]), sizeof(double) * ntri_col);
+    psio->write_entry(fileno, const_cast<char *>(name_.c_str()), reinterpret_cast<char *>(temp.get()),
+                      sizeof(double) * ntri_col);
     if (!already_open) psio->close(fileno, 1);  // Close and keep
-    temp.reset();
-
 }  //
 
 void Tensor2d::write_anti_symm(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
@@ -2076,13 +2486,18 @@ void Tensor2d::write_anti_symm(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
 }  //
 
 void Tensor2d::read(psi::PSIO *psio, size_t fileno) {
+    if (fileno == PSIF_DFOCC_AMPS &&
+        amps_cache().load(name_, A2d_[0], static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_))) {
+        return;
+    }
     // Check to see if the file is open
     bool already_open = false;
     if (psio->open_check(fileno))
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->read_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0], sizeof(double) * dim1_ * dim2_);
+    psio->read_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0],
+                     sizeof(double) * static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_));
     if (!already_open) psio->close(fileno, 1);  // Close and keep
 }
 
@@ -2099,24 +2514,34 @@ void Tensor2d::read(psi::PSIO *psio, size_t fileno, psio_address start, psio_add
 }
 
 void Tensor2d::read(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
+    if (fileno == PSIF_DFOCC_AMPS &&
+        amps_cache().load(name_, A2d_[0], static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_))) {
+        return;
+    }
     // Check to see if the file is open
     bool already_open = false;
     if (psio->open_check(fileno))
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->read_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0], sizeof(double) * dim1_ * dim2_);
+    psio->read_entry(fileno, const_cast<char *>(name_.c_str()), (char *)A2d_[0],
+                     sizeof(double) * static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_));
     if (!already_open) psio->close(fileno, 1);  // Close and keep
 }
 
 void Tensor2d::read(std::shared_ptr<psi::PSIO> psio, const std::string &label, size_t fileno) {
-    //Check to see if the file is open
+    if (fileno == PSIF_DFOCC_AMPS &&
+        amps_cache().load(label, A2d_[0], static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_))) {
+        return;
+    }
+    // Check to see if the file is open
     bool already_open = false;
     if (psio->open_check(fileno))
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->read_entry(fileno, const_cast<char *>(label.c_str()), (char *)A2d_[0], sizeof(double) * dim1_ * dim2_);
+    psio->read_entry(fileno, const_cast<char *>(label.c_str()), (char *)A2d_[0],
+                     sizeof(double) * static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_));
     if (!already_open) psio->close(fileno, 1);  // Close and keep
 }
 
@@ -2181,9 +2606,13 @@ void Tensor2d::read(std::shared_ptr<psi::PSIO> psio, size_t fileno, bool three_i
 }  //
 
 void Tensor2d::read_symm(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
+    if (fileno == PSIF_DFOCC_AMPS && dim1_ == dim2_ &&
+        amps_cache().load(name_, A2d_[0], static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_))) {
+        return;
+    }
     // Form Lower triangular part
-    int ntri_col = 0.5 * dim1_ * (dim1_ + 1);
-    SharedTensor1d temp = std::make_shared<Tensor1d>("temp", ntri_col);
+    const size_t ntri_col = static_cast<size_t>(dim1_) * (static_cast<size_t>(dim1_) + 1UL) / 2UL;
+    std::unique_ptr<double[]> temp(new double[ntri_col]);
 
     // Check to see if the file is open
     bool already_open = false;
@@ -2191,18 +2620,21 @@ void Tensor2d::read_symm(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
         already_open = true;
     else
         psio->open(fileno, PSIO_OPEN_OLD);
-    psio->read_entry(fileno, const_cast<char *>(name_.c_str()), (char *)&(temp->A1d_[0]), sizeof(double) * ntri_col);
+    psio->read_entry(fileno, const_cast<char *>(name_.c_str()), reinterpret_cast<char *>(temp.get()),
+                     sizeof(double) * ntri_col);
     if (!already_open) psio->close(fileno, 1);  // Close and keep
 
-#pragma omp parallel for
+#pragma omp parallel for schedule(static)
     for (int p = 0; p < dim1_; p++) {
+        const size_t row_off = static_cast<size_t>(p) * (static_cast<size_t>(p) + 1UL) / 2UL;
+        const double *src_p = temp.get() + row_off;
+        double *dst_p = A2d_[p];
         for (int q = 0; q <= p; q++) {
-            int pq = index2(p, q);
-            A2d_[p][q] = temp->get(pq);
-            A2d_[q][p] = temp->get(pq);
+            const double val = src_p[q];
+            dst_p[q] = val;
+            A2d_[q][p] = val;
         }
     }
-    temp.reset();
 }  //
 
 void Tensor2d::read_anti_symm(std::shared_ptr<psi::PSIO> psio, size_t fileno) {
@@ -2583,15 +3015,22 @@ void Tensor2d::sort(int sort_type, const SharedTensor2d &A, double alpha, double
             outfile->Printf("\tTensor2d::sort dimensions are NOT consistent!\n");
             throw PSIEXCEPTION("Tensor2d::sort dimensions are NOT consistent!");
         }
-#pragma omp parallel for
+#pragma omp parallel for collapse(2) schedule(static)
         for (int p = 0; p < d1; p++) {
             for (int q = 0; q < d2; q++) {
-                int pq = A->row_idx_[p][q];
-                for (int r = 0; r < d3; r++) {
+                const int pq = p * d2 + q;
+                const double *src = A->A2d_[pq];
+                double *dst = A2d_[pq];
+                if (beta == 0.0) {
                     for (int s = 0; s < d4; s++) {
-                        int rs = A->col_idx_[r][s];
-                        int sr = col_idx_[s][r];
-                        A2d_[pq][sr] = (alpha * A->A2d_[pq][rs]) + (beta * A2d_[pq][sr]);
+                        double *dst_s = dst + static_cast<size_t>(s) * d3;
+                        for (int r = 0; r < d3; r++) dst_s[r] = alpha * src[static_cast<size_t>(r) * d4 + s];
+                    }
+                } else {
+                    for (int s = 0; s < d4; s++) {
+                        double *dst_s = dst + static_cast<size_t>(s) * d3;
+                        for (int r = 0; r < d3; r++)
+                            dst_s[r] = alpha * src[static_cast<size_t>(r) * d4 + s] + beta * dst_s[r];
                     }
                 }
             }
@@ -2603,16 +3042,26 @@ void Tensor2d::sort(int sort_type, const SharedTensor2d &A, double alpha, double
             outfile->Printf("\tTensor2d::sort dimensions are NOT consistent!\n");
             throw PSIEXCEPTION("Tensor2d::sort dimensions are NOT consistent!");
         }
-#pragma omp parallel for
+#pragma omp parallel for collapse(2) schedule(static)
         for (int p = 0; p < d1; p++) {
-            for (int q = 0; q < d2; q++) {
-                int pq = A->row_idx_[p][q];
-                for (int r = 0; r < d3; r++) {
-                    for (int s = 0; s < d4; s++) {
-                        int rs = A->col_idx_[r][s];
-                        int pr = row_idx_[p][r];
-                        int qs = col_idx_[q][s];
-                        A2d_[pr][qs] = (alpha * A->A2d_[pq][rs]) + (beta * A2d_[pr][qs]);
+            for (int r = 0; r < d3; r++) {
+                double *dst_pr = A2d_[p * d3 + r];
+                const size_t r_off = static_cast<size_t>(r) * d4;
+                if (beta == 0.0) {
+                    for (int q = 0; q < d2; q++) {
+                        const double *src_pqr = A->A2d_[p * d2 + q] + r_off;
+                        double *dst_q = dst_pr + static_cast<size_t>(q) * d4;
+                        if (alpha == 1.0) {
+                            std::memcpy(dst_q, src_pqr, static_cast<size_t>(d4) * sizeof(double));
+                        } else {
+                            for (int s = 0; s < d4; s++) dst_q[s] = alpha * src_pqr[s];
+                        }
+                    }
+                } else {
+                    for (int q = 0; q < d2; q++) {
+                        const double *src_pqr = A->A2d_[p * d2 + q] + r_off;
+                        double *dst_q = dst_pr + static_cast<size_t>(q) * d4;
+                        for (int s = 0; s < d4; s++) dst_q[s] = alpha * src_pqr[s] + beta * dst_q[s];
                     }
                 }
             }
@@ -2624,16 +3073,21 @@ void Tensor2d::sort(int sort_type, const SharedTensor2d &A, double alpha, double
             outfile->Printf("\tTensor2d::sort dimensions are NOT consistent!\n");
             throw PSIEXCEPTION("Tensor2d::sort dimensions are NOT consistent!");
         }
-#pragma omp parallel for
+#pragma omp parallel for collapse(2) schedule(static)
         for (int p = 0; p < d1; p++) {
-            for (int q = 0; q < d2; q++) {
-                int pq = A->row_idx_[p][q];
-                for (int r = 0; r < d3; r++) {
+            for (int r = 0; r < d3; r++) {
+                double *dst_pr = A2d_[p * d3 + r];
+                const size_t r_off = static_cast<size_t>(r) * d4;
+                if (beta == 0.0) {
                     for (int s = 0; s < d4; s++) {
-                        int rs = A->col_idx_[r][s];
-                        int pr = row_idx_[p][r];
-                        int sq = col_idx_[s][q];
-                        A2d_[pr][sq] = (alpha * A->A2d_[pq][rs]) + (beta * A2d_[pr][sq]);
+                        double *dst_s = dst_pr + static_cast<size_t>(s) * d2;
+                        for (int q = 0; q < d2; q++) dst_s[q] = alpha * A->A2d_[p * d2 + q][r_off + s];
+                    }
+                } else {
+                    for (int s = 0; s < d4; s++) {
+                        double *dst_s = dst_pr + static_cast<size_t>(s) * d2;
+                        for (int q = 0; q < d2; q++)
+                            dst_s[q] = alpha * A->A2d_[p * d2 + q][r_off + s] + beta * dst_s[q];
                     }
                 }
             }
@@ -2645,16 +3099,22 @@ void Tensor2d::sort(int sort_type, const SharedTensor2d &A, double alpha, double
             outfile->Printf("\tTensor2d::sort dimensions are NOT consistent!\n");
             throw PSIEXCEPTION("Tensor2d::sort dimensions are NOT consistent!");
         }
-#pragma omp parallel for
+#pragma omp parallel for collapse(2) schedule(static)
         for (int p = 0; p < d1; p++) {
-            for (int q = 0; q < d2; q++) {
-                int pq = A->row_idx_[p][q];
-                for (int r = 0; r < d3; r++) {
-                    for (int s = 0; s < d4; s++) {
-                        int rs = A->col_idx_[r][s];
-                        int ps = row_idx_[p][s];
-                        int qr = col_idx_[q][r];
-                        A2d_[ps][qr] = (alpha * A->A2d_[pq][rs]) + (beta * A2d_[ps][qr]);
+            for (int s = 0; s < d4; s++) {
+                double *dst_ps = A2d_[p * d4 + s];
+                if (beta == 0.0) {
+                    for (int q = 0; q < d2; q++) {
+                        const double *src_pq = A->A2d_[p * d2 + q];
+                        double *dst_q = dst_ps + static_cast<size_t>(q) * d3;
+                        for (int r = 0; r < d3; r++) dst_q[r] = alpha * src_pq[static_cast<size_t>(r) * d4 + s];
+                    }
+                } else {
+                    for (int q = 0; q < d2; q++) {
+                        const double *src_pq = A->A2d_[p * d2 + q];
+                        double *dst_q = dst_ps + static_cast<size_t>(q) * d3;
+                        for (int r = 0; r < d3; r++)
+                            dst_q[r] = alpha * src_pq[static_cast<size_t>(r) * d4 + s] + beta * dst_q[r];
                     }
                 }
             }
@@ -2666,16 +3126,21 @@ void Tensor2d::sort(int sort_type, const SharedTensor2d &A, double alpha, double
             outfile->Printf("\tTensor2d::sort dimensions are NOT consistent!\n");
             throw PSIEXCEPTION("Tensor2d::sort dimensions are NOT consistent!");
         }
-#pragma omp parallel for
+#pragma omp parallel for collapse(2) schedule(static)
         for (int p = 0; p < d1; p++) {
-            for (int q = 0; q < d2; q++) {
-                int pq = A->row_idx_[p][q];
-                for (int r = 0; r < d3; r++) {
-                    int rq = col_idx_[r][q];
-                    for (int s = 0; s < d4; s++) {
-                        int rs = A->col_idx_[r][s];
-                        int ps = row_idx_[p][s];
-                        A2d_[ps][rq] = (alpha * A->A2d_[pq][rs]) + (beta * A2d_[ps][rq]);
+            for (int s = 0; s < d4; s++) {
+                double *dst_ps = A2d_[p * d4 + s];
+                if (beta == 0.0) {
+                    for (int r = 0; r < d3; r++) {
+                        double *dst_r = dst_ps + static_cast<size_t>(r) * d2;
+                        const size_t rs = static_cast<size_t>(r) * d4 + s;
+                        for (int q = 0; q < d2; q++) dst_r[q] = alpha * A->A2d_[p * d2 + q][rs];
+                    }
+                } else {
+                    for (int r = 0; r < d3; r++) {
+                        double *dst_r = dst_ps + static_cast<size_t>(r) * d2;
+                        const size_t rs = static_cast<size_t>(r) * d4 + s;
+                        for (int q = 0; q < d2; q++) dst_r[q] = alpha * A->A2d_[p * d2 + q][rs] + beta * dst_r[q];
                     }
                 }
             }
@@ -2687,16 +3152,18 @@ void Tensor2d::sort(int sort_type, const SharedTensor2d &A, double alpha, double
             outfile->Printf("\tTensor2d::sort dimensions are NOT consistent!\n");
             throw PSIEXCEPTION("Tensor2d::sort dimensions are NOT consistent!");
         }
-#pragma omp parallel for
-        for (int p = 0; p < d1; p++) {
-            for (int q = 0; q < d2; q++) {
-                int pq = A->row_idx_[p][q];
-                for (int r = 0; r < d3; r++) {
-                    for (int s = 0; s < d4; s++) {
-                        int rs = A->col_idx_[r][s];
-                        int qp = row_idx_[q][p];
-                        A2d_[qp][rs] = (alpha * A->A2d_[pq][rs]) + (beta * A2d_[qp][rs]);
-                    }
+        const size_t ncol = static_cast<size_t>(d3) * d4;
+#pragma omp parallel for collapse(2) schedule(static)
+        for (int q = 0; q < d2; q++) {
+            for (int p = 0; p < d1; p++) {
+                const double *src = A->A2d_[p * d2 + q];
+                double *dst = A2d_[q * d1 + p];
+                if (beta == 0.0 && alpha == 1.0) {
+                    std::memcpy(dst, src, ncol * sizeof(double));
+                } else if (beta == 0.0) {
+                    for (size_t i = 0; i < ncol; i++) dst[i] = alpha * src[i];
+                } else {
+                    for (size_t i = 0; i < ncol; i++) dst[i] = alpha * src[i] + beta * dst[i];
                 }
             }
         }
@@ -2770,16 +3237,22 @@ void Tensor2d::sort(int sort_type, const SharedTensor2d &A, double alpha, double
             outfile->Printf("\tTensor2d::sort dimensions are NOT consistent!\n");
             throw PSIEXCEPTION("Tensor2d::sort dimensions are NOT consistent!");
         }
-#pragma omp parallel for
-        for (int p = 0; p < d1; p++) {
-            for (int q = 0; q < d2; q++) {
-                int pq = A->row_idx_[p][q];
-                for (int r = 0; r < d3; r++) {
-                    for (int s = 0; s < d4; s++) {
-                        int rs = A->col_idx_[r][s];
-                        int qs = row_idx_[q][s];
-                        int pr = col_idx_[p][r];
-                        A2d_[qs][pr] = (alpha * A->A2d_[pq][rs]) + (beta * A2d_[qs][pr]);
+#pragma omp parallel for collapse(2) schedule(static)
+        for (int q = 0; q < d2; q++) {
+            for (int s = 0; s < d4; s++) {
+                double *dst_qs = A2d_[q * d4 + s];
+                if (beta == 0.0) {
+                    for (int p = 0; p < d1; p++) {
+                        const double *src_pq = A->A2d_[p * d2 + q];
+                        double *dst_p = dst_qs + static_cast<size_t>(p) * d3;
+                        for (int r = 0; r < d3; r++) dst_p[r] = alpha * src_pq[static_cast<size_t>(r) * d4 + s];
+                    }
+                } else {
+                    for (int p = 0; p < d1; p++) {
+                        const double *src_pq = A->A2d_[p * d2 + q];
+                        double *dst_p = dst_qs + static_cast<size_t>(p) * d3;
+                        for (int r = 0; r < d3; r++)
+                            dst_p[r] = alpha * src_pq[static_cast<size_t>(r) * d4 + s] + beta * dst_p[r];
                     }
                 }
             }
@@ -3255,21 +3728,24 @@ void Tensor2d::apply_denom_os(int frzc, int occA, int occB, const SharedTensor2d
 }  //
 
 void Tensor2d::apply_denom_chem(int frzc, int occ, const SharedTensor2d &fock) {
-    int aocc = d1_;
-    int avir = d2_;
+    const int aocc = d1_;
+    const int avir = d2_;
+    const size_t ov = static_cast<size_t>(aocc) * avir;
+    std::vector<double> eo(aocc), ev(avir);
+    for (int i = 0; i < aocc; ++i) eo[i] = fock->A2d_[i + frzc][i + frzc];
+    for (int a = 0; a < avir; ++a) ev[a] = fock->A2d_[a + occ][a + occ];
+    double *data = A2d_[0];
 
-#pragma omp parallel for
+#pragma omp parallel for collapse(2) schedule(static)
     for (int i = 0; i < aocc; i++) {
-        double di = fock->A2d_[i + frzc][i + frzc];
         for (int a = 0; a < avir; a++) {
-            double dia = di - fock->A2d_[a + occ][a + occ];
-            int ia = row_idx_[i][a];
+            const double dia = eo[i] - ev[a];
+            double *row = data + static_cast<size_t>(i * avir + a) * ov;
             for (int j = 0; j < aocc; j++) {
-                double diaj = dia + fock->A2d_[j + frzc][j + frzc];
+                const double diaj = dia + eo[j];
+                double *r_j = row + static_cast<size_t>(j) * avir;
                 for (int b = 0; b < avir; b++) {
-                    double diajb = diaj - fock->A2d_[b + occ][b + occ];
-                    int jb = col_idx_[j][b];
-                    A2d_[ia][jb] /= diajb;
+                    r_j[b] /= (diaj - ev[b]);
                 }
             }
         }
@@ -3422,29 +3898,41 @@ void Tensor2d::dirprd112(const SharedTensor1d &a, const SharedTensor1d &b, doubl
 }  //
 
 void Tensor2d::dirprd224(const SharedTensor2d &a, const SharedTensor2d &b) {
-#pragma omp parallel for
-    for (int i = 0; i < d1_; i++) {
-        for (int j = 0; j < d2_; j++) {
-            int ij = row_idx_[i][j];
-            for (int k = 0; k < d3_; k++) {
-                for (int l = 0; l < d4_; l++) {
-                    int kl = col_idx_[k][l];
-                    A2d_[ij][kl] = a->get(i, j) * b->get(k, l);
-                }
+    const int n1 = d1_, n2 = d2_;
+    const size_t col_sz = static_cast<size_t>(dim2_);
+    const double *ap = a->A2d_[0];
+    const double *bp = b->A2d_[0];
+    double *dst = A2d_[0];
+#pragma omp parallel for collapse(2) schedule(static)
+    for (int i = 0; i < n1; i++) {
+        for (int j = 0; j < n2; j++) {
+            const double aij = ap[static_cast<size_t>(i) * n2 + j];
+            double *row = dst + static_cast<size_t>(i * n2 + j) * col_sz;
+            for (size_t kl = 0; kl < col_sz; kl++) {
+                row[kl] = aij * bp[kl];
             }
         }
     }
 }  //
 
 void Tensor2d::dirprd224(const SharedTensor2d &a, const SharedTensor2d &b, double alpha, double beta) {
-#pragma omp parallel for
-    for (int i = 0; i < d1_; i++) {
-        for (int j = 0; j < d2_; j++) {
-            int ij = row_idx_[i][j];
-            for (int k = 0; k < d3_; k++) {
-                for (int l = 0; l < d4_; l++) {
-                    int kl = col_idx_[k][l];
-                    A2d_[ij][kl] = (alpha * a->get(i, j) * b->get(k, l)) + (beta * A2d_[ij][kl]);
+    const int n1 = d1_, n2 = d2_;
+    const size_t col_sz = static_cast<size_t>(dim2_);
+    const double *ap = a->A2d_[0];
+    const double *bp = b->A2d_[0];
+    double *dst = A2d_[0];
+#pragma omp parallel for collapse(2) schedule(static)
+    for (int i = 0; i < n1; i++) {
+        for (int j = 0; j < n2; j++) {
+            const double aij = alpha * ap[static_cast<size_t>(i) * n2 + j];
+            double *row = dst + static_cast<size_t>(i * n2 + j) * col_sz;
+            if (beta == 0.0) {
+                for (size_t kl = 0; kl < col_sz; kl++) {
+                    row[kl] = aij * bp[kl];
+                }
+            } else {
+                for (size_t kl = 0; kl < col_sz; kl++) {
+                    row[kl] = aij * bp[kl] + beta * row[kl];
                 }
             }
         }
@@ -3476,29 +3964,27 @@ double *Tensor2d::to_vector() {
 }  //
 
 double Tensor2d::rms() {
+    const size_t n = static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_);
+    const double *p = A2d_[0];
     double summ = 0.0;
-#pragma omp parallel for reduction(+ : summ)
-    for (int i = 0; i < dim1_; ++i) {
-        for (int j = 0; j < dim2_; ++j) {
-            summ += A2d_[i][j] * A2d_[i][j];
-        }
+#pragma omp parallel for schedule(static) reduction(+ : summ)
+    for (size_t idx = 0; idx < n; ++idx) {
+        summ += p[idx] * p[idx];
     }
-    summ = std::sqrt(summ / (dim1_ * dim2_));
-
-    return summ;
+    return std::sqrt(summ / static_cast<double>(n));
 }  //
 
 double Tensor2d::rms(const SharedTensor2d &a) {
+    const size_t n = static_cast<size_t>(dim1_) * static_cast<size_t>(dim2_);
+    const double *p = A2d_[0];
+    const double *q = a->A2d_[0];
     double summ = 0.0;
-#pragma omp parallel for reduction(+ : summ)
-    for (int i = 0; i < dim1_; ++i) {
-        for (int j = 0; j < dim2_; ++j) {
-            summ += (A2d_[i][j] - a->A2d_[i][j]) * (A2d_[i][j] - a->A2d_[i][j]);
-        }
+#pragma omp parallel for schedule(static) reduction(+ : summ)
+    for (size_t idx = 0; idx < n; ++idx) {
+        const double d = p[idx] - q[idx];
+        summ += d * d;
     }
-    summ = std::sqrt(summ / (dim1_ * dim2_));
-
-    return summ;
+    return std::sqrt(summ / static_cast<double>(n));
 }  //
 
 void Tensor2d::set_act_oo(int aocc, const SharedTensor2d &a) {
@@ -4084,33 +4570,69 @@ void Tensor2d::form_b_la(const SharedTensor2d &A) {
 }  //
 
 void Tensor2d::symmetrize() {
-    SharedTensor2d temp = std::make_shared<Tensor2d>(dim2_, dim1_);
-    temp = transpose();
-    add(temp);
-    scale(0.5);
-    temp.reset();
-    /*
-    #pragma omp parallel for
-    for (int i=0; i<dim2_; ++i) {
-        for (int j=0; j<dim1_; ++j) {
-             A2d_[i][j] = 0.5 * (A2d_[i][j] + A2d_[j][i]);
+    const long int n = dim1_;
+    double *p = A2d_[0];
+    constexpr long int BS = 32;
+    const long int nb = (n + BS - 1) / BS;
+#pragma omp parallel for schedule(dynamic, 1)
+    for (long int bi = 0; bi < nb; ++bi) {
+        const long int i0 = bi * BS;
+        const long int i1 = std::min<long int>(n, i0 + BS);
+        // Diagonal tile
+        for (long int i = i0; i < i1; ++i) {
+            for (long int j = i + 1; j < i1; ++j) {
+                const double v = 0.5 * (p[i * n + j] + p[j * n + i]);
+                p[i * n + j] = v;
+                p[j * n + i] = v;
+            }
+        }
+        // Off-diagonal tiles
+        for (long int bj = bi + 1; bj < nb; ++bj) {
+            const long int j0 = bj * BS;
+            const long int j1 = std::min<long int>(n, j0 + BS);
+            for (long int i = i0; i < i1; ++i) {
+                for (long int j = j0; j < j1; ++j) {
+                    const double v = 0.5 * (p[i * n + j] + p[j * n + i]);
+                    p[i * n + j] = v;
+                    p[j * n + i] = v;
+                }
+            }
         }
     }
-    */
-
 }  //
 
 void Tensor2d::symmetrize(const SharedTensor2d &A) {
-#pragma omp parallel for
-    for (int i = 0; i < dim1_; ++i) {
-        for (int j = 0; j < dim2_; ++j) {
-            A2d_[i][j] = 0.5 * (A->A2d_[i][j] + A->A2d_[j][i]);
+    const long int n = dim1_;
+    double *dst = A2d_[0];
+    const double *src = A->A2d_[0];
+#pragma omp parallel for schedule(static)
+    for (long int i = 0; i < n; ++i) {
+        double *di = dst + i * n;
+        const double *si = src + i * n;
+        for (long int j = 0; j < n; ++j) {
+            di[j] = 0.5 * (si[j] + src[j * n + i]);
         }
     }
-
 }  //
 
 void Tensor2d::symmetrize3(const SharedTensor2d &A) {
+    if (A.get() == this && d2_ == d3_) {
+        const long int n = d2_;
+        const size_t nn = static_cast<size_t>(n) * n;
+        double *data = A2d_[0];
+#pragma omp parallel for schedule(static)
+        for (int Q = 0; Q < d1_; ++Q) {
+            double *p = data + static_cast<size_t>(Q) * nn;
+            for (long int i = 0; i < n; ++i) {
+                for (long int j = i + 1; j < n; ++j) {
+                    const double v = 0.5 * (p[i * n + j] + p[j * n + i]);
+                    p[i * n + j] = v;
+                    p[j * n + i] = v;
+                }
+            }
+        }
+        return;
+    }
     SharedTensor2d temp = std::make_shared<Tensor2d>("temp", d1_, d3_, d2_);
     temp->swap_3index_col(A);
     add(temp);

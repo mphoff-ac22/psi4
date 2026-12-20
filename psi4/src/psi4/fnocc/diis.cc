@@ -26,7 +26,10 @@
  * @END LICENSE
  */
 
-#include <cinttypes>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
 #include "ccsd.h"
 #include "blas.h"
 #include "psi4/libqt/qt.h"
@@ -35,7 +38,7 @@ using namespace psi;
 
 /*================================================================
 
-   diis functions
+   diis functions (with optional zero-I/O in-core storage)
 
 ================================================================*/
 
@@ -45,54 +48,89 @@ namespace fnocc {
 void CoupledCluster::DIIS(double* c, int64_t nvec, int64_t n, int replace_diis_iter) {
     integer nvar = nvec + 1;
     integer* ipiv = (integer*)malloc(nvar * sizeof(integer));
-    doublereal* temp = (doublereal*)malloc(sizeof(doublereal) * maxdiis * maxdiis);
     doublereal* A = (doublereal*)malloc(sizeof(doublereal) * nvar * nvar);
     doublereal* B = (doublereal*)malloc(sizeof(doublereal) * nvar);
     memset((void*)A, '\0', nvar * nvar * sizeof(double));
     memset((void*)B, '\0', nvar * sizeof(double));
     B[nvec] = -1.;
 
-    char* evector = (char*)malloc(1000 * sizeof(char));
-
-    auto psio = std::make_shared<PSIO>();
-    psio->open(PSIF_DCC_EVEC, PSIO_OPEN_OLD);
-
-    // add row to matrix, don't build the whole thing.
-    psio->read_entry(PSIF_DCC_EVEC, "error matrix", (char*)&temp[0], maxdiis * maxdiis * sizeof(double));
-    for (int64_t i = 0; i < nvec; i++) {
-        for (int64_t j = 0; j < nvec; j++) {
-            A[i * nvar + j] = temp[i * maxdiis + j];
+    if (diis_in_core_) {
+        for (long int i = 0; i < nvec; i++) {
+            for (long int j = 0; j < nvec; j++) {
+                A[i * nvar + j] = diis_err_mat_[i * maxdiis + j];
+            }
         }
-    }
-
-    if (nvec <= 3) {
-        for (int64_t i = 0; i < nvec; i++) {
-            sprintf(evector, "evector%" PRId64, i + 1);
+        auto par_dot = [](size_t len, const double* x, const double* y) -> double {
+            double s = 0.0;
+#pragma omp parallel for schedule(static, 65536) reduction(+ : s)
+            for (size_t k = 0; k < len; ++k) s += x[k] * y[k];
+            return s;
+        };
+        if (nvec <= 3) {
+            for (long int i = 0; i < nvec; i++) {
+                for (long int j = i; j < nvec; j++) {
+                    double sum = par_dot(static_cast<size_t>(n), diis_err_vecs_[i].data(), diis_err_vecs_[j].data());
+                    A[i * nvar + j] = sum;
+                    A[j * nvar + i] = sum;
+                }
+            }
+        } else {
+            long int i = (nvec <= maxdiis && iter <= maxdiis) ? (nvec - 1) : (replace_diis_iter - 1);
+            for (long int j = 0; j < nvec; j++) {
+                double sum = par_dot(static_cast<size_t>(n), diis_err_vecs_[i].data(), diis_err_vecs_[j].data());
+                A[i * nvar + j] = sum;
+                A[j * nvar + i] = sum;
+            }
+        }
+        for (long int i = 0; i < nvec; i++) {
+            for (long int j = 0; j < nvec; j++) {
+                diis_err_mat_[i * maxdiis + j] = A[i * nvar + j];
+            }
+        }
+    } else {
+        doublereal* temp = (doublereal*)malloc(sizeof(doublereal) * maxdiis * maxdiis);
+        char* evector = (char*)malloc(1000 * sizeof(char));
+        auto psio = std::make_shared<PSIO>();
+        psio->open(PSIF_DCC_EVEC, PSIO_OPEN_OLD);
+        psio->read_entry(PSIF_DCC_EVEC, "error matrix", (char*)&temp[0], maxdiis * maxdiis * sizeof(double));
+        for (long int i = 0; i < nvec; i++) {
+            for (long int j = 0; j < nvec; j++) {
+                A[i * nvar + j] = temp[i * maxdiis + j];
+            }
+        }
+        if (nvec <= 3) {
+            for (long int i = 0; i < nvec; i++) {
+                sprintf(evector, "evector%li", i + 1);
+                psio->read_entry(PSIF_DCC_EVEC, evector, (char*)&tempt[0], n * sizeof(double));
+                for (long int j = i; j < nvec; j++) {
+                    sprintf(evector, "evector%li", j + 1);
+                    psio->read_entry(PSIF_DCC_EVEC, evector, (char*)&tempv[0], n * sizeof(double));
+                    double sum = C_DDOT(n, tempt, 1, tempv, 1);
+                    A[i * nvar + j] = sum;
+                    A[j * nvar + i] = sum;
+                }
+            }
+        } else {
+            long int i = (nvec <= maxdiis && iter <= maxdiis) ? (nvec - 1) : (replace_diis_iter - 1);
+            sprintf(evector, "evector%li", i + 1);
             psio->read_entry(PSIF_DCC_EVEC, evector, (char*)&tempt[0], n * sizeof(double));
-            for (int64_t j = i; j < nvec; j++) {
-                sprintf(evector, "evector%" PRId64, j + 1);
+            for (long int j = 0; j < nvec; j++) {
+                sprintf(evector, "evector%li", j + 1);
                 psio->read_entry(PSIF_DCC_EVEC, evector, (char*)&tempv[0], n * sizeof(double));
                 double sum = C_DDOT(n, tempt, 1, tempv, 1);
                 A[i * nvar + j] = sum;
                 A[j * nvar + i] = sum;
             }
         }
-    } else {
-        int64_t i;
-        if (nvec <= maxdiis && iter <= maxdiis) {
-            i = nvec - 1;
-        } else {
-            i = replace_diis_iter - 1;
+        for (long int i = 0; i < nvec; i++) {
+            for (long int j = 0; j < nvec; j++) {
+                temp[i * maxdiis + j] = A[i * nvar + j];
+            }
         }
-        sprintf(evector, "evector%" PRId64, i + 1);
-        psio->read_entry(PSIF_DCC_EVEC, evector, (char*)&tempt[0], n * sizeof(double));
-        for (int64_t j = 0; j < nvec; j++) {
-            sprintf(evector, "evector%" PRId64, j + 1);
-            psio->read_entry(PSIF_DCC_EVEC, evector, (char*)&tempv[0], n * sizeof(double));
-            double sum = C_DDOT(n, tempt, 1, tempv, 1);
-            A[i * nvar + j] = sum;
-            A[j * nvar + i] = sum;
-        }
+        psio->write_entry(PSIF_DCC_EVEC, "error matrix", (char*)&temp[0], maxdiis * maxdiis * sizeof(double));
+        free(temp);
+        psio->close(PSIF_DCC_EVEC, 1);
+        free(evector);
     }
 
     int64_t j = nvec;
@@ -102,37 +140,40 @@ void CoupledCluster::DIIS(double* c, int64_t nvec, int64_t n, int replace_diis_i
     }
     A[nvar * nvar - 1] = 0.;
 
-    // save matrix for next iteration
-    for (int64_t i = 0; i < nvec; i++) {
-        for (int64_t j = 0; j < nvec; j++) {
-            temp[i * maxdiis + j] = A[i * nvar + j];
-        }
-    }
-    psio->write_entry(PSIF_DCC_EVEC, "error matrix", (char*)&temp[0], maxdiis * maxdiis * sizeof(double));
-    free(temp);
-    psio->close(PSIF_DCC_EVEC, 1);
-    free(evector);
-
-    integer nrhs, lda, ldb, info;
-    nrhs = 1;
-    lda = ldb = nvar;
-    info = 0;
+    integer nrhs = 1, lda = nvar, ldb = nvar, info = 0;
     DGESV(nvar, nrhs, A, lda, ipiv, B, ldb, info);
     C_DCOPY(nvec, B, 1, c, 1);
 
     free(A);
     free(B);
     free(ipiv);
-    psio.reset();
 }
 
 void CoupledCluster::DIISOldVector(int64_t iter, int diis_iter, int replace_diis_iter) {
-    int64_t j, o = ndoccact;
-    int64_t arraysize, v = nvirt;
-    arraysize = o * o * v * v;
+    long int o = ndoccact;
+    long int v = nvirt;
+    long int arraysize = o * o * v * v;
+
+    if (diis_in_core_) {
+        int slot = (diis_iter <= maxdiis && iter <= maxdiis) ? diis_iter : replace_diis_iter;
+        // Note: diis_iter == 0 writes slot 0 (which DIIS never reads, matching original oldvector0);
+        // slots 1..maxdiis map to indices 0..maxdiis-1.
+        if (slot >= 1 && slot <= maxdiis) {
+            if (static_cast<long int>(diis_old_vecs_.size()) < maxdiis) {
+                diis_old_vecs_.resize(maxdiis);
+            }
+            auto& dst = diis_old_vecs_[slot - 1];
+            const size_t tot = static_cast<size_t>(arraysize + o * v);
+            if (dst.size() != tot) dst.resize(tot);
+            double* dp = dst.data();
+#pragma omp parallel for schedule(static, 65536)
+            for (size_t k = 0; k < static_cast<size_t>(arraysize); ++k) dp[k] = tb[k];
+            std::memcpy(dp + arraysize, t1, o * v * sizeof(double));
+        }
+        return;
+    }
 
     char* oldvector = (char*)malloc(1000 * sizeof(char));
-
     if (diis_iter <= maxdiis && iter <= maxdiis) {
         sprintf(oldvector, "oldvector%i", diis_iter);
     } else {
@@ -146,12 +187,11 @@ void CoupledCluster::DIISOldVector(int64_t iter, int diis_iter, int replace_diis
         psio->open(PSIF_DCC_OVEC, PSIO_OPEN_OLD);
     }
 
-    psio_address addr;
-    addr = PSIO_ZERO;
+    psio_address addr = PSIO_ZERO;
 
     if (t2_on_disk) {
         psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&integrals[0], o * o * v * v * sizeof(double));
+        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&integrals[0], arraysize * sizeof(double));
         psio->close(PSIF_DCC_T2, 1);
         tb = integrals;
     }
@@ -159,15 +199,36 @@ void CoupledCluster::DIISOldVector(int64_t iter, int diis_iter, int replace_diis
     psio->write(PSIF_DCC_OVEC, oldvector, (char*)&tb[0], arraysize * sizeof(double), addr, &addr);
     psio->write(PSIF_DCC_OVEC, oldvector, (char*)&t1[0], o * v * sizeof(double), addr, &addr);
     psio->close(PSIF_DCC_OVEC, 1);
-    psio.reset();
-
     free(oldvector);
 }
+
 double CoupledCluster::DIISErrorVector(int diis_iter, int replace_diis_iter, int iter) {
-    double nrm;
-    int64_t i, j, o = ndoccact;
-    int64_t arraysize, v = nvirt;
-    arraysize = o * o * v * v;
+    long int o = ndoccact;
+    long int v = nvirt;
+    long int arraysize = o * o * v * v;
+    const size_t tot_len = static_cast<size_t>(arraysize + o * v);
+    double nrm2 = 0.0;
+#pragma omp parallel for schedule(static, 65536) reduction(+ : nrm2)
+    for (size_t k = 0; k < tot_len; ++k) nrm2 += tempv[k] * tempv[k];
+    double nrm = std::sqrt(nrm2);
+
+    if (diis_in_core_) {
+        if (diis_iter == 0) {
+            diis_err_mat_.assign(static_cast<size_t>(maxdiis) * maxdiis, 0.0);
+        }
+        int slot = (diis_iter <= maxdiis && iter <= maxdiis) ? diis_iter : replace_diis_iter;
+        if (slot >= 1 && slot <= maxdiis) {
+            if (static_cast<long int>(diis_err_vecs_.size()) < maxdiis) {
+                diis_err_vecs_.resize(maxdiis);
+            }
+            auto& dst = diis_err_vecs_[slot - 1];
+            if (dst.size() != tot_len) dst.resize(tot_len);
+            double* dp = dst.data();
+#pragma omp parallel for schedule(static, 65536)
+            for (size_t k = 0; k < tot_len; ++k) dp[k] = tempv[k];
+        }
+        return nrm;
+    }
 
     char* evector = (char*)malloc(1000 * sizeof(char));
     if (diis_iter <= maxdiis && iter <= maxdiis) {
@@ -187,29 +248,40 @@ double CoupledCluster::DIISErrorVector(int diis_iter, int replace_diis_iter, int
         psio->open(PSIF_DCC_EVEC, PSIO_OPEN_OLD);
     }
 
-    nrm = C_DNRM2(arraysize + o * v, tempv, 1);
     psio->write_entry(PSIF_DCC_EVEC, evector, (char*)&tempv[0], (arraysize + o * v) * sizeof(double));
-
     psio->close(PSIF_DCC_EVEC, 1);
-    psio.reset();
-
     free(evector);
 
-    // return convergence
     return nrm;
 }
+
 void CoupledCluster::DIISNewAmplitudes(int diis_iter, int& replace_diis_iter) {
-    int64_t o = ndoccact;
-    int64_t arraysize, v = nvirt;
-    arraysize = o * o * v * v;
+    long int o = ndoccact;
+    long int v = nvirt;
+    long int arraysize = o * o * v * v;
+    long int max = diis_iter;
+    if (max > maxdiis) max = maxdiis;
 
-    char* oldvector;
-    oldvector = (char*)malloc(1000 * sizeof(char));
+    if (diis_in_core_) {
+        std::vector<const double*> vptrs(max);
+        for (long int j = 0; j < max; ++j) vptrs[j] = diis_old_vecs_[j].data();
+#pragma omp parallel for schedule(static, 65536)
+        for (size_t k = 0; k < static_cast<size_t>(arraysize); ++k) {
+            double acc = 0.0;
+            for (long int j = 0; j < max; ++j) acc += diisvec[j] * vptrs[j][k];
+            tb[k] = acc;
+        }
+        for (long int k = 0; k < o * v; ++k) {
+            double acc = 0.0;
+            for (long int j = 0; j < max; ++j) acc += diisvec[j] * vptrs[j][arraysize + k];
+            t1[k] = acc;
+        }
+        return;
+    }
 
+    char* oldvector = (char*)malloc(1000 * sizeof(char));
     auto psio = std::make_shared<PSIO>();
     psio->open(PSIF_DCC_OVEC, PSIO_OPEN_OLD);
-
-    psio_address addr;
 
     if (t2_on_disk) {
         tb = integrals;
@@ -218,31 +290,22 @@ void CoupledCluster::DIISNewAmplitudes(int diis_iter, int& replace_diis_iter) {
     memset((void*)tb, '\0', arraysize * sizeof(double));
     memset((void*)t1, '\0', o * v * sizeof(double));
 
-    int64_t max = diis_iter;
-    if (max > maxdiis) max = maxdiis;
-
-    for (int64_t j = 1; j <= max; j++) {
-        addr = PSIO_ZERO;
-        sprintf(oldvector, "oldvector%" PRId64, j);
+    for (long int j = 1; j <= max; j++) {
+        psio_address addr = PSIO_ZERO;
+        sprintf(oldvector, "oldvector%li", j);
         psio->read(PSIF_DCC_OVEC, oldvector, (char*)&tempt[0], arraysize * sizeof(double), addr, &addr);
         C_DAXPY(arraysize, diisvec[j - 1], tempt, 1, tb, 1);
         psio->read(PSIF_DCC_OVEC, oldvector, (char*)&tempt[0], o * v * sizeof(double), addr, &addr);
         C_DAXPY(o * v, diisvec[j - 1], tempt, 1, t1, 1);
-        // if ( std::fabs( diisvec[j-1] ) < min ) {
-        //    min = std::fabs( diisvec[j-1] );
-        //    replace_diis_iter = j;
-        //}
     }
     psio->close(PSIF_DCC_OVEC, 1);
     free(oldvector);
 
     if (t2_on_disk) {
         psio->open(PSIF_DCC_T2, PSIO_OPEN_NEW);
-        psio->write_entry(PSIF_DCC_T2, "t2", (char*)&tb[0], o * o * v * v * sizeof(double));
+        psio->write_entry(PSIF_DCC_T2, "t2", (char*)&tb[0], arraysize * sizeof(double));
         psio->close(PSIF_DCC_T2, 1);
     }
-
-    psio.reset();
 }
-}
-}
+}  // namespace fnocc
+}  // namespace psi

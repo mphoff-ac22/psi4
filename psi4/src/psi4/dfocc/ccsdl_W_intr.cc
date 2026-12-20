@@ -26,6 +26,10 @@
  * @END LICENSE
  */
 
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
 #include "psi4/libqt/qt.h"
 #include "defines.h"
 #include "dfocc.h"
@@ -47,14 +51,16 @@ void DFOCC::ccsdl_VmnijL2() {
     V = std::make_shared<Tensor2d>("V <IJ|KL>", naoccA, naoccA, naoccA, naoccA);
     V->read(psio_, PSIF_DFOCC_AMPS);
 
-    // Form (ma|nb)
-    K = std::make_shared<Tensor2d>("Int (MA|NB)", naoccA, navirA, naoccA, navirA);
-    K->gemm(true, false, bQiaA, bQiaA, 1.0, 0.0);
-
-    // Form <mn|ab>
+    // Form <mn|ab> from cached (ma|nb) when available
     U = std::make_shared<Tensor2d>("Int <MN|AB>", naoccA, naoccA, navirA, navirA);
-    U->sort(1324, K, 1.0, 0.0);
-    K.reset();
+    if (J_iajb_cache_) {
+        U->sort(1324, J_iajb_cache_, 1.0, 0.0);
+    } else {
+        K = std::make_shared<Tensor2d>("Int (MA|NB)", naoccA, navirA, naoccA, navirA);
+        K->gemm(true, false, bQiaA, bQiaA, 1.0, 0.0);
+        U->sort(1324, K, 1.0, 0.0);
+        K.reset();
+    }
 
     // l_ij^ab <= \sum_{m,n} I_mn^ab Vmnij
     // I_mn^ab = <mn|ab>
@@ -868,48 +874,116 @@ void DFOCC::ccsdl_WmbejL2() {
 //======================================================================
 void DFOCC::ccsdl_LijmeL2_high_mem() {
     // defs
-    SharedTensor2d K, M, L, I, T, Lnew, U, Tau, W, X, Y, S, A;
-    SharedTensor2d V, Vs, Ts, Va, Ta, J;
+    SharedTensor2d K, L, Lnew, X, Y, J;
 
     timer_on("LijmeL2");
+
+    const long int o = naoccA;
+    const long int v = navirA;
+    const long int oo = o * o;
+    const long int ov = o * v;
+    const long int vv = v * v;
+    const long int vtri = ntri_abAA;
 
     L = std::make_shared<Tensor2d>("L <IJ|KA>", naoccA, naoccA, naoccA, navirA);
     L->read(psio_, PSIF_DFOCC_AMPS);
 
-    // Read in B(Q,a>=b)
-    bQabA.reset();
-    K = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, ntri_abAA);
-    K->read(psio_, PSIF_DFOCC_INTS);
-
-    // J(ma,e>=b)
-    J = std::make_shared<Tensor2d>("J (MF, A>=E)", naoccA * navirA, ntri_abAA);
-    J->gemm(true, false, bQiaA, K, 1.0, 0.0);
-    K.reset();
-
-    // Build <me|ab>
-    I = std::make_shared<Tensor2d>("I (ME,AB)", naoccA, navirA, navirA, navirA);
-#pragma omp parallel for
-    for (int m = 0; m < naoccA; ++m) {
-        for (int e = 0; e < navirA; ++e) {
-            int me = ia_idxAA->get(m, e);
-            for (int a = 0; a < navirA; ++a) {
-                int ma = ia_idxAA->get(m, a);
-                for (int b = 0; b < navirA; ++b) {
-                    int eb = index2(e, b);
-                    int ab = ab_idxAA->get(a, b);
-                    I->set(me, ab, J->get(ma, eb));
+    auto get_bQab_tri = [&]() -> SharedTensor2d {
+        SharedTensor2d Ktri = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, ntri_abAA);
+        if (bQabA) {
+            const double *bsrc = bQabA->data();
+            double *kdst = Ktri->data();
+#pragma omp parallel for schedule(static)
+            for (long int Q = 0; Q < nQ; ++Q) {
+                const double *bq = bsrc + static_cast<size_t>(Q) * vv;
+                double *kq = kdst + static_cast<size_t>(Q) * vtri;
+                for (long int e = 0; e < v; ++e) {
+                    std::memcpy(kq + e * (e + 1) / 2, bq + e * v, static_cast<size_t>(e + 1) * sizeof(double));
                 }
             }
+        } else {
+            Ktri->read(psio_, PSIF_DFOCC_INTS);
+        }
+        return Ktri;
+    };
+
+    // Build constant NUMA-interleaved I_meab_cache_(ov, vv) = <me|ab> ONCE if <= 15% RAM!
+    if (!lijme_cache_tried_) {
+        lijme_cache_tried_ = true;
+        const size_t n_tot = static_cast<size_t>(ov) * static_cast<size_t>(vv);
+        const size_t budget = static_cast<size_t>(0.15 * static_cast<double>(memory));
+        if (n_tot * sizeof(double) <= budget) {
+            K = get_bQab_tri();
+            J = std::make_shared<Tensor2d>("J (MF, A>=E)", naoccA * navirA, ntri_abAA);
+            J->gemm(true, false, bQiaA, K, 1.0, 0.0);
+            K.reset();
+
+            I_meab_cache_.reset(new double[n_tot]);
+            I_meab_cache_size_ = n_tot;
+            double *ip = I_meab_cache_.get();
+#pragma omp parallel for schedule(static, 262144)
+            for (size_t idx = 0; idx < n_tot; ++idx) ip[idx] = 0.0;
+
+            const double *j_d = J->data();
+#pragma omp parallel for collapse(2) schedule(static)
+            for (long int m = 0; m < o; ++m) {
+                for (long int e = 0; e < v; ++e) {
+                    const long int me = m * v + e;
+                    double *dst_me = ip + static_cast<size_t>(me) * vv;
+                    const double *jm_base = j_d + static_cast<size_t>(m * v) * vtri;
+                    const long int e_tri = e * (e + 1) / 2;
+                    for (long int a = 0; a < v; ++a) {
+                        const double *jma = jm_base + static_cast<size_t>(a) * vtri;
+                        double *dst_a = dst_me + a * v;
+                        std::memcpy(dst_a, jma + e_tri, static_cast<size_t>(e + 1) * sizeof(double));
+                        for (long int b = e + 1; b < v; ++b) {
+                            dst_a[b] = jma[b * (b + 1) / 2 + e];
+                        }
+                    }
+                }
+            }
+            J.reset();
         }
     }
-    J.reset();
 
     // Y(ij,ab) <= -\sum_{me} L(ij,me) <me|ab>
-    // X(ia,jb) = Y(ij,ab)
-    // l_ij^ab <= X(ia,jb) + X(jb,ia)
     Y = std::make_shared<Tensor2d>("Y <IJ|AB>", naoccA, naoccA, navirA, navirA);
-    Y->gemm(false, false, L, I, -1.0, 0.0);
-    I.reset();
+    if (I_meab_cache_) {
+        C_DGEMM('n', 'n', oo, vv, ov, -1.0, L->data(), ov, I_meab_cache_.get(), vv, 0.0, Y->data(), vv);
+    } else {
+        // Scalable memory-bounded fallback: stream m=0..o-1 without allocating O(o*v^3) or reloading bQabA!
+        K = get_bQab_tri();
+        const double *b_ia = bQiaA->data();
+        const double *l_d = L->data();
+        double *y_d = Y->data();
+        std::vector<double> b_m(static_cast<size_t>(nQ) * v);
+        std::vector<double> j_m(static_cast<size_t>(v) * vtri);
+        std::vector<double> i_m(static_cast<size_t>(v) * vv);
+        for (long int m = 0; m < o; ++m) {
+#pragma omp parallel for schedule(static)
+            for (long int Q = 0; Q < nQ; ++Q) {
+                std::memcpy(b_m.data() + Q * v, b_ia + (static_cast<size_t>(Q) * o + m) * v,
+                            static_cast<size_t>(v) * sizeof(double));
+            }
+            C_DGEMM('t', 'n', v, vtri, nQ, 1.0, b_m.data(), v, K->data(), vtri, 0.0, j_m.data(), vtri);
+#pragma omp parallel for schedule(static)
+            for (long int e = 0; e < v; ++e) {
+                double *dst_e = i_m.data() + static_cast<size_t>(e) * vv;
+                const long int e_tri = e * (e + 1) / 2;
+                for (long int a = 0; a < v; ++a) {
+                    const double *jma = j_m.data() + static_cast<size_t>(a) * vtri;
+                    double *dst_a = dst_e + a * v;
+                    std::memcpy(dst_a, jma + e_tri, static_cast<size_t>(e + 1) * sizeof(double));
+                    for (long int b = e + 1; b < v; ++b) {
+                        dst_a[b] = jma[b * (b + 1) / 2 + e];
+                    }
+                }
+            }
+            C_DGEMM('n', 'n', oo, vv, v, -1.0, const_cast<double *>(l_d + m * v), ov, i_m.data(), vv,
+                    (m == 0 ? 0.0 : 1.0), y_d, vv);
+        }
+        K.reset();
+    }
     L.reset();
     X = std::make_shared<Tensor2d>("X (IA|JB)", naoccA, navirA, naoccA, navirA);
     X->sort(1324, Y, 1.0, 0.0);
@@ -921,10 +995,6 @@ void DFOCC::ccsdl_LijmeL2_high_mem() {
     X.reset();
     Lnew->write_symm(psio_, PSIF_DFOCC_AMPS);
     Lnew.reset();
-
-    // Read in B(Q,ab)
-    bQabA = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, navirA, navirA);
-    bQabA->read(psio_, PSIF_DFOCC_INTS, true, true);
 
     timer_off("LijmeL2");
 
@@ -1137,135 +1207,17 @@ void DFOCC::ccsdl_WabefL2() {
 }  // end ccsdl_WabefL2
 
 //======================================================================
-//    WabefL2: High memory version
+//    WabefL2: High memory version (reuses static packed Vpm + 2x C_DSYMM)
 //======================================================================
 void DFOCC::ccsdl_WabefL2_high_mem() {
-    // defs
-    SharedTensor2d K, M, L, I, T, Lnew, U, Tau, W, X, Y, S, A;
-    SharedTensor2d V, Vs, Ts, Va, Ta, J, T1;
-
     timer_on("WabefL2");
 
     // l_ij^ab <= \sum_{ef} l_ij^ef W_efab
-    // (+)l(ij, ab) = 1/2 (l_ij^ab + l_ji^ab) * (2 - \delta_{ab})
-    // (-)l(ij, ab) = 1/2 (l_ij^ab - l_ji^ab) * (2 - \delta_{ab})
-    U = std::make_shared<Tensor2d>("(+)L [I>=J|A>=B]", ntri_ijAA, ntri_abAA);
-    T = std::make_shared<Tensor2d>("(-)L [I>=J|A>=B]", ntri_ijAA, ntri_abAA);
-#pragma omp parallel for
-    for (int i = 0; i < naoccA; ++i) {
-        for (int j = 0; j <= i; ++j) {
-            int ij = index2(i, j);
-            for (int a = 0; a < navirA; ++a) {
-                int ia = ia_idxAA->get(i, a);
-                int ja = ia_idxAA->get(j, a);
-                for (int b = 0; b <= a; ++b) {
-                    double perm = (a == b ? 1.0 : 2.0);
-                    int ab = index2(a, b);
-                    int jb = ia_idxAA->get(j, b);
-                    int ib = ia_idxAA->get(i, b);
-                    double value1 = 0.5 * perm * (l2->get(ia, jb) + l2->get(ja, ib));
-                    double value2 = 0.5 * perm * (l2->get(ia, jb) - l2->get(ja, ib));
-                    U->set(ij, ab, value1);
-                    T->set(ij, ab, value2);
-                }
-            }
-        }
-    }
-
-    // Read B(Q,a>=b)
-    bQabA.reset();
-    K = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, ntri_abAA);
-    K->read(psio_, PSIF_DFOCC_INTS);
-
-    // Form (A>=E|B>=F) : cost = V4N/4
-    J = std::make_shared<Tensor2d>("J (A>=E|B>=F)", ntri_abAA, ntri_abAA);
-    J->gemm(true, false, K, K, 1.0, 0.0);
-    K.reset();
-
-    // malloc
-    Vs = std::make_shared<Tensor2d>("(+)V[A] (B, E>=F)", navirA, ntri_abAA);
-    Va = std::make_shared<Tensor2d>("(-)V[A] (B, E>=F)", navirA, ntri_abAA);
-    Ts = std::make_shared<Tensor2d>("(+)T[A] (B, I>=J)", navirA, ntri_ijAA);
-    Ta = std::make_shared<Tensor2d>("(-)T[B] (B, I>=J)", navirA, ntri_ijAA);
-
-    // Symmetric & Anti-symmetric contributions
-    S = std::make_shared<Tensor2d>("S (A>=B, I>=J)", ntri_abAA, ntri_ijAA);
-    A = std::make_shared<Tensor2d>("A (A>=B, I>=J)", ntri_abAA, ntri_ijAA);
-    // Main loop
-    for (int a = 0; a < navirA; ++a) {
-        int nb = a + 1;
-
-// Form (+)V[a](b, e>=f)
-#pragma omp parallel for
-        for (int b = 0; b <= a; ++b) {
-            for (int e = 0; e < navirA; ++e) {
-                int ae = index2(a, e);
-                int be = index2(b, e);
-                for (int f = 0; f <= e; ++f) {
-                    int ef = index2(e, f);
-                    int bf = index2(b, f);
-                    int af = index2(a, f);
-                    double value1 = 0.5 * (J->get(ae, bf) + J->get(af, be));
-                    double value2 = 0.5 * (J->get(ae, bf) - J->get(af, be));
-                    Vs->set(b, ef, value1);
-                    Va->set(b, ef, value2);
-                }
-            }
-        }
-
-        // Form T[a](b, i>=j) = \sum_{e>=f} Tau(i>=j,e>=f) V[a](b, e>=f)
-        Ts->contract(false, true, nb, ntri_ijAA, ntri_abAA, Vs, U, 1.0, 0.0);
-        Ta->contract(false, true, nb, ntri_ijAA, ntri_abAA, Va, T, 1.0, 0.0);
-
-// Form S(ij,ab) & A(ij,ab)
-#pragma omp parallel for
-        for (int b = 0; b <= a; ++b) {
-            int ab = index2(a, b);
-            for (int i = 0; i < naoccA; ++i) {
-                for (int j = 0; j <= i; ++j) {
-                    int ij = index2(i, j);
-                    S->add(ab, ij, Ts->get(b, ij));
-                    A->add(ab, ij, Ta->get(b, ij));
-                }
-            }
-        }
-    }
-    J.reset();
-    Vs.reset();
-    Va.reset();
-    Ts.reset();
-    Ta.reset();
-    U.reset();
-    T.reset();
-
-    // L(ia,jb) <-- S(a>=b,i>=j) + A(a>=b,i>=j)
-    Lnew = std::make_shared<Tensor2d>("New L2 (IA|JB)", naoccA, navirA, naoccA, navirA);
+    SharedTensor2d Lnew = std::make_shared<Tensor2d>("New L2 (IA|JB)", naoccA, navirA, naoccA, navirA);
     Lnew->read_symm(psio_, PSIF_DFOCC_AMPS);
-#pragma omp parallel for
-    for (int a = 0; a < navirA; ++a) {
-        for (int b = 0; b < navirA; ++b) {
-            int ab = index2(a, b);
-            for (int i = 0; i < naoccA; ++i) {
-                int ia = ia_idxAA->get(i, a);
-                for (int j = 0; j < naoccA; ++j) {
-                    int jb = ia_idxAA->get(j, b);
-                    int ij = index2(i, j);
-                    int perm1 = (i > j) ? 1 : -1;
-                    int perm2 = (a > b) ? 1 : -1;
-                    double value = S->get(ab, ij) + (perm1 * perm2 * A->get(ab, ij));
-                    Lnew->add(ia, jb, value);
-                }
-            }
-        }
-    }
-    S.reset();
-    A.reset();
+    contract_vpm_abef(l2->data(), Lnew->data());
     Lnew->write_symm(psio_, PSIF_DFOCC_AMPS);
     Lnew.reset();
-
-    // Read B(Q,ab)
-    bQabA = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, navirA, navirA);
-    bQabA->read(psio_, PSIF_DFOCC_INTS, true, true);
 
     timer_off("WabefL2");
 

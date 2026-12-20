@@ -41,6 +41,11 @@
 #include "psi4/psifiles.h"
 #include "psi4/libpsi4util/PsiOutStream.h"
 #include "psi4/libqt/qt.h"
+#ifdef USING_LAPACK_MKL
+#include <mkl.h>
+#elif defined(__unix__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 PSI_API int64_t Position(int64_t i, int64_t j);
 
@@ -63,6 +68,55 @@ class TimerGuard {
 
    private:
     std::string key_;
+};
+
+// Portable RAII guard that pins BLAS to 1 thread across outer OpenMP regions.
+// Uses compile-time MKL API when linked with MKL, otherwise resolves OpenBLAS or BLIS
+// thread-control symbols dynamically via dlsym (zero extra link dependencies).
+struct ScopedBlasSingleThread {
+    int prev_mkl = 1;
+    int prev_ob = 0;
+    long prev_blis = 0;
+    using ob_get_t = int (*)();
+    using ob_set_t = void (*)(int);
+    using blis_get_t = long (*)();
+    using blis_set_t = void (*)(long);
+    ob_set_t ob_set = nullptr;
+    blis_set_t blis_set = nullptr;
+
+    ScopedBlasSingleThread() {
+#ifdef USING_LAPACK_MKL
+        prev_mkl = mkl_get_max_threads();
+        mkl_set_num_threads(1);
+#elif defined(__unix__) || defined(__APPLE__)
+        static ob_get_t s_ob_get = reinterpret_cast<ob_get_t>(dlsym(RTLD_DEFAULT, "openblas_get_num_threads"));
+        static ob_set_t s_ob_set = reinterpret_cast<ob_set_t>(dlsym(RTLD_DEFAULT, "openblas_set_num_threads"));
+        static blis_get_t s_blis_get = reinterpret_cast<blis_get_t>(dlsym(RTLD_DEFAULT, "bli_thread_get_num_threads"));
+        static blis_set_t s_blis_set = reinterpret_cast<blis_set_t>(dlsym(RTLD_DEFAULT, "bli_thread_set_num_threads"));
+        if (s_ob_get && s_ob_set) {
+            prev_ob = s_ob_get();
+            if (prev_ob > 1) {
+                s_ob_set(1);
+                ob_set = s_ob_set;
+            }
+        }
+        if (s_blis_get && s_blis_set) {
+            prev_blis = s_blis_get();
+            if (prev_blis > 1) {
+                s_blis_set(1);
+                blis_set = s_blis_set;
+            }
+        }
+#endif
+    }
+    ~ScopedBlasSingleThread() {
+#ifdef USING_LAPACK_MKL
+        mkl_set_num_threads(prev_mkl);
+#elif defined(__unix__) || defined(__APPLE__)
+        if (ob_set) ob_set(prev_ob);
+        if (blis_set) blis_set(prev_blis);
+#endif
+    }
 };
 
 std::tuple<SharedMatrix, SharedMatrix> spin_adapt(SharedMatrix ss, SharedMatrix os);
@@ -204,6 +258,10 @@ class CoupledCluster : public Wavefunction {
     void DIISNewAmplitudes(int diis_iter, int &replace_diis_iter);
     int64_t maxdiis;
     double *diisvec;
+    bool diis_in_core_ = false;
+    std::vector<std::vector<double>> diis_old_vecs_;
+    std::vector<std::vector<double>> diis_err_vecs_;
+    std::vector<double> diis_err_mat_;
 
     /// basic parameters
     int64_t ndoccact, ndocc, nvirt, nso, nmotemp, nmo, nfzc, nfzv, nvirt_no;
@@ -295,6 +353,43 @@ class PSI_API DFCoupledCluster : public CoupledCluster {
     virtual void T1Integrals();
     /// generate t1-transformed Fock matrix
     virtual void T1Fock();
+
+    /// one-time initialization of bare MO 3-index integrals, bare Fock, and cached intermediates
+    void InitBareIntegrals();
+    /// disk-free virtual-tiled DF-(T)
+    PsiReturnType df_triples();
+
+    bool bare_ints_ready_ = false;
+    bool scf_bvv_incore_ = false;
+    bool have_v_bare_abef_ = false;
+    bool r2_in_core_ = false;
+    bool qvo_in_core_ = false;
+    bool e2iajb_in_core_ = false;
+
+    std::vector<double> B0_oo_;        // (nQ, o, o) bare CC 3-index integrals
+    std::vector<double> B0_vv_;        // (nQ, v, v) bare CC 3-index integrals
+    std::vector<double> B0_vv_t_;      // (v, v, nQ) bare CC 3-index integrals (for fast Vabcd / triples)
+    std::vector<double> Bscf_oo_;      // (nQ_scf, o, o)
+    std::vector<double> Bscf_ov_;      // (nQ_scf, o, v)
+    std::vector<double> Bscf_vv_;      // (nQ_scf, v, v) if scf_bvv_incore_
+    std::vector<double> F0_oo_;        // (o, o) bare active Fock
+    std::vector<double> F0_ov_;        // (o, v) bare active Fock
+    std::vector<double> F0_vv_;        // (v, v) bare active Fock
+    std::vector<double> R2_buf_;       // (o^2 v^2) in-core residual
+    std::vector<double> qvo_buf_;      // (nQ, v, o) in-core T1-transformed qvo
+    std::vector<double> E2iajb_buf_;   // (o*v, o*v) constant (ia|jb)
+    std::vector<double> W_mnij_buf_;   // (o^4) saved sum_{cd} t(cd,ij) (mc|nd) for Vabcd1 t1 dressing
+    std::unique_ptr<double[]> Vpm_abef_;  // (vtri, vtri) NUMA-interleaved static packed Vp (upper) & Vm (lower)
+    size_t Vpm_abef_size_ = 0;
+    std::vector<double> Vp_diag_;         // (vtri) diagonal of Vp
+    std::vector<double> Vm_diag_;         // (vtri) diagonal of Vm
+    std::unique_ptr<double[]> J_bcd_cache_;  // (o, v, v, v) NUMA-interleaved cached bare (mc|bd) for Path B t1-dressing
+    size_t J_bcd_cache_size_ = 0;
+    std::vector<double> vpm_tp_buf_, vpm_tm_buf_, vpm_s_buf_, vpm_a_buf_;
+    std::unique_ptr<double[]> oovv_int_buf_;
+    size_t oovv_int_buf_size_ = 0;
+    std::vector<double> Y_Qdi_buf_, Y_pack_buf_, Qov_pack_buf_;
+    bool j_bcd_tried_ = false;
 
     /// evaluate cc diagrams
     virtual void CCResidual();

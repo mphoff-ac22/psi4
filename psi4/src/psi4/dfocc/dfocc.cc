@@ -45,9 +45,10 @@ DFOCC::DFOCC(SharedWavefunction ref_wfn, Options &options) : Wavefunction(option
     common_init();
 }  //
 
-DFOCC::~DFOCC() {}  //
+DFOCC::~DFOCC() { Tensor2d::clear_runtime_caches(); }  //
 
 void DFOCC::common_init() {
+    Tensor2d::clear_runtime_caches();
     print_ = options_.get_int("PRINT");
     if (print_ > 0) options_.print();
 

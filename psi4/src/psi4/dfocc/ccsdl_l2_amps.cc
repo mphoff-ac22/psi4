@@ -26,6 +26,9 @@
  * @END LICENSE
  */
 
+#include <algorithm>
+#include <cmath>
+#include <vector>
 #include "psi4/libqt/qt.h"
 #include "defines.h"
 #include "dfocc.h"
@@ -94,7 +97,11 @@ void DFOCC::ccsdl_l2_amps() {
 
         // l_ij^ab <= <ij|ab>
         Lnew = std::make_shared<Tensor2d>("New L2 (IA|JB)", naoccA, navirA, naoccA, navirA);
-        Lnew->gemm(true, false, bQiaA, bQiaA, 1.0, 0.0);
+        if (J_iajb_cache_) {
+            Lnew->copy(J_iajb_cache_);
+        } else {
+            Lnew->gemm(true, false, bQiaA, bQiaA, 1.0, 0.0);
+        }
 
         // Contributions of X
         Lnew->axpy(X, 2.0);
@@ -130,7 +137,7 @@ void DFOCC::ccsdl_l2_amps() {
             ccsdl_WabefL2_high_mem();
         }
 
-        // Denom
+        // Denom + RMS + L1/L2 update + DIIS (zero Matrix mmap/copies when in-core!)
         Lnew = std::make_shared<Tensor2d>("New L2 (IA|JB)", naoccA, navirA, naoccA, navirA);
         Lnew->read_symm(psio_, PSIF_DFOCC_AMPS);
         if (wfn_type_ == "DF-CCSD(T)") {
@@ -139,63 +146,157 @@ void DFOCC::ccsdl_l2_amps() {
             Lnew->axpy(tL2, 1.0);
             tL2.reset();
         }
-        Lnew->apply_denom_chem(nfrzc, noccA, FockA);
 
-        // Reset T1
-        rms_t1 = l1newA->rms(l1A);
-        SharedTensor2d Rl1A = std::make_shared<Tensor2d>("RL1 <I|A>", naoccA, navirA);
-        Rl1A->copy(l1newA);
-        Rl1A->subtract(l1A);
-        l1A->copy(l1newA);
+        if (do_diis_ == 1 && ccsdl_fast_diis_.enabled) {
+            const int o = naoccA, v = navirA;
+            const size_t ov = static_cast<size_t>(o) * v;
+            std::vector<double> eo(o), ev(v);
+            for (int i = 0; i < o; ++i) eo[i] = FockA->get(i + nfrzc, i + nfrzc);
+            for (int a = 0; a < v; ++a) ev[a] = FockA->get(a + noccA, a + noccA);
 
-        // Reset T2
-        rms_t2 = Lnew->rms(l2);
-        // Error vector
-        Tau = std::make_shared<Tensor2d>("RL2 (IA|JB)", naoccA, navirA, naoccA, navirA);
-        Tau->copy(Lnew);
-        Tau->subtract(l2);
-        l2->copy(Lnew);
-        Lnew.reset();
+            double *v_l2 = nullptr, *v_l1 = nullptr, *e_l2 = nullptr, *e_l1 = nullptr;
+            const int slot = ccsdl_fast_diis_.prepare_slot(&v_l2, &v_l1, &e_l2, &e_l1);
 
-        // DIIS
-        auto RL2 = std::make_shared<Matrix>("RL2", naoccA * navirA, naoccA * navirA);
-        Tau->to_matrix(RL2);
-        Tau.reset();
-        auto L2 = std::make_shared<Matrix>("L2", naoccA * navirA, naoccA * navirA);
-        l2->to_matrix(L2);
-        auto RL1 = std::make_shared<Matrix>("RL1", naoccA, navirA);
-        Rl1A->to_matrix(RL1);
-        Rl1A.reset();
-        auto L1 = std::make_shared<Matrix>("L1", naoccA, navirA);
-        l1A->to_matrix(L1);
+            double *l1_d = l1A->data();
+            const double *l1n_d = l1newA->data();
+            double ssq1 = 0.0;
+            for (size_t k = 0; k < ov; ++k) {
+                const double val = l1n_d[k];
+                const double diff = val - l1_d[k];
+                ssq1 += diff * diff;
+                e_l1[k] = diff;
+                v_l1[k] = val;
+                l1_d[k] = val;
+            }
+            rms_t1 = std::sqrt(ssq1 / static_cast<double>(ov));
 
-        // add entry
-        if (do_diis_ == 1) ccsdlDiisManager->add_entry(RL2.get(), RL1.get(), L2.get(), L1.get());
-        RL2.reset();
-        RL1.reset();
+            double *l2_d = l2->data();
+            const double *ln_d = Lnew->data();
+            double ssq2 = 0.0;
+#pragma omp parallel for collapse(2) schedule(static) reduction(+ : ssq2)
+            for (int i = 0; i < o; ++i) {
+                for (int a = 0; a < v; ++a) {
+                    const double dia = eo[i] - ev[a];
+                    const size_t row_off = static_cast<size_t>(i * v + a) * ov;
+                    const double *ln_r = ln_d + row_off;
+                    double *l2_r = l2_d + row_off;
+                    double *vl_r = v_l2 + row_off;
+                    double *el_r = e_l2 + row_off;
+                    for (int j = 0; j < o; ++j) {
+                        const double diaj = dia + eo[j];
+                        const size_t jv = static_cast<size_t>(j) * v;
+                        for (int b = 0; b < v; ++b) {
+                            const size_t col = jv + b;
+                            const double val = ln_r[col] / (diaj - ev[b]);
+                            const double diff = val - l2_r[col];
+                            ssq2 += diff * diff;
+                            el_r[col] = diff;
+                            vl_r[col] = val;
+                            l2_r[col] = val;
+                        }
+                    }
+                }
+            }
+            rms_t2 = std::sqrt(ssq2 / (static_cast<double>(ov) * static_cast<double>(ov)));
+            Lnew.reset();
 
-        // extrapolate
-        if (do_diis_ == 1) {
-            if (ccsdlDiisManager->subspace_size() >= cc_mindiis_) ccsdlDiisManager->extrapolate(L2.get(), L1.get());
-            l2->set2(L2);
-            l1A->set2(L1);
+            ccsdl_fast_diis_.update_and_extrapolate(slot, cc_mindiis_, l2_d, l1_d);
+        } else {
+            Lnew->apply_denom_chem(nfrzc, noccA, FockA);
+
+            // Reset T1
+            rms_t1 = l1newA->rms(l1A);
+            SharedTensor2d Rl1A = std::make_shared<Tensor2d>("RL1 <I|A>", naoccA, navirA);
+            Rl1A->copy(l1newA);
+            Rl1A->subtract(l1A);
+            l1A->copy(l1newA);
+
+            // Reset T2
+            rms_t2 = Lnew->rms(l2);
+            // Error vector
+            Tau = std::make_shared<Tensor2d>("RL2 (IA|JB)", naoccA, navirA, naoccA, navirA);
+            Tau->copy(Lnew);
+            Tau->subtract(l2);
+            l2->copy(Lnew);
+            Lnew.reset();
+
+            // DIIS (OnDisk fallback)
+            if (do_diis_ == 1) {
+                auto RL2 = std::make_shared<Matrix>("RL2", naoccA * navirA, naoccA * navirA);
+                Tau->to_matrix(RL2);
+                Tau.reset();
+                auto L2 = std::make_shared<Matrix>("L2", naoccA * navirA, naoccA * navirA);
+                l2->to_matrix(L2);
+                auto RL1 = std::make_shared<Matrix>("RL1", naoccA, navirA);
+                Rl1A->to_matrix(RL1);
+                Rl1A.reset();
+                auto L1 = std::make_shared<Matrix>("L1", naoccA, navirA);
+                l1A->to_matrix(L1);
+
+                ccsdlDiisManager->add_entry(RL2.get(), RL1.get(), L2.get(), L1.get());
+                RL2.reset();
+                RL1.reset();
+                if (ccsdlDiisManager->subspace_size() >= cc_mindiis_) ccsdlDiisManager->extrapolate(L2.get(), L1.get());
+                l2->set2(L2);
+                l1A->set2(L1);
+                L1.reset();
+                L2.reset();
+            } else {
+                Tau.reset();
+                Rl1A.reset();
+            }
         }
-        L1.reset();
-        L2.reset();
 
-        // Form Tau(ia,jb) = L(ia,jb) + l(ia) * l(jb)
-        Tau = std::make_shared<Tensor2d>("Tau (IA|JB)", naoccA, navirA, naoccA, navirA);
-        ccsdl_tau_amps(Tau, l2);
-
-        // Energy
-        U = std::make_shared<Tensor2d>("2*Tau(ia,jb) - Tau(ib,ja)", naoccA, navirA, naoccA, navirA);
-        U->sort(1432, Tau, 1.0, 0.0);
-        U->scale(-1.0);
-        U->axpy(Tau, 2.0);
-        Tau.reset();
-        K = std::make_shared<Tensor2d>("DF_BASIS_CC MO Ints (IA|JB)", naoccA, navirA, naoccA, navirA);
-        K->gemm(true, false, bQiaA, bQiaA, 1.0, 0.0);
-        EcorrL = U->vector_dot(K);
+        // Fused Energy: EcorrL = sum_{i,a,j,b} (2*TauL(ia,jb) - TauL(ib,ja)) * (ia|jb) (zero Tau/U allocation!)
+        if (J_iajb_cache_) {
+            const int o = naoccA, v = navirA;
+            const size_t ov = static_cast<size_t>(o) * v;
+            const double *l2_d = l2->data();
+            const double *l1_d = l1A->data();
+            const double *j_d = J_iajb_cache_->data();
+            double ecorr = 0.0;
+#pragma omp parallel for collapse(2) schedule(static) reduction(+ : ecorr)
+            for (int i = 0; i < o; ++i) {
+                for (int j = 0; j < o; ++j) {
+                    const double *l1i = l1_d + static_cast<size_t>(i) * v;
+                    const double *l1j = l1_d + static_cast<size_t>(j) * v;
+                    double loc = 0.0;
+                    for (int a0 = 0; a0 < v; a0 += 32) {
+                        const int a1 = std::min(v, a0 + 32);
+                        for (int b0 = 0; b0 < v; b0 += 32) {
+                            const int b1 = std::min(v, b0 + 32);
+                            for (int a = a0; a < a1; ++a) {
+                                const double l1_ia = l1i[a];
+                                const double l1_ja = l1j[a];
+                                const size_t row_ia = static_cast<size_t>(i * v + a) * ov + static_cast<size_t>(j) * v;
+                                const double *l2_ia_j = l2_d + row_ia;
+                                const double *j_ia_j = j_d + row_ia;
+                                for (int b = b0; b < b1; ++b) {
+                                    const double tau_iajb = l2_ia_j[b] + l1_ia * l1j[b];
+                                    const double tau_ibja =
+                                        l2_d[static_cast<size_t>(i * v + b) * ov + static_cast<size_t>(j) * v + a] +
+                                        l1i[b] * l1_ja;
+                                    loc += (2.0 * tau_iajb - tau_ibja) * j_ia_j[b];
+                                }
+                            }
+                        }
+                    }
+                    ecorr += loc;
+                }
+            }
+            EcorrL = ecorr;
+        } else {
+            Tau = std::make_shared<Tensor2d>("Tau (IA|JB)", naoccA, navirA, naoccA, navirA);
+            ccsdl_tau_amps(Tau, l2);
+            U = std::make_shared<Tensor2d>("2*Tau(ia,jb) - Tau(ib,ja)", naoccA, navirA, naoccA, navirA);
+            U->sort(1432, Tau, 1.0, 0.0);
+            U->scale(-1.0);
+            U->axpy(Tau, 2.0);
+            Tau.reset();
+            K = std::make_shared<Tensor2d>("DF_BASIS_CC MO Ints (IA|JB)", naoccA, navirA, naoccA, navirA);
+            K->gemm(true, false, bQiaA, bQiaA, 1.0, 0.0);
+            EcorrL = U->vector_dot(K);
+        }
         EccsdL = Escf + EcorrL;
 
         // print

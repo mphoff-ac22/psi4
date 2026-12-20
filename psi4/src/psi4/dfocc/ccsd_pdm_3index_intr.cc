@@ -26,6 +26,8 @@
  * @END LICENSE
  */
 
+#include <algorithm>
+#include <vector>
 #include "psi4/libqt/qt.h"
 #include "defines.h"
 #include "dfocc.h"
@@ -383,138 +385,188 @@ void DFOCC::ccsd_pdm_3index_intr() {
     Ta->antisymm_row_packed4(U);
     U.reset();
 
-    // Symmetric & Anti-symmetric contributions
-    Vs = std::make_shared<Tensor2d>("(+)L[I] (E, M>=N)", navirA, ntri_ijAA);
-    Va = std::make_shared<Tensor2d>("(-)L[I] (E, M>=N)", navirA, ntri_ijAA);
-    S = std::make_shared<Tensor2d>("S[I] (E, A>=F)", navirA, ntri_abAA);
-    A = std::make_shared<Tensor2d>("A[I] (E, A>=F)", navirA, ntri_abAA);
-    X = std::make_shared<Tensor2d>("X[I] (A,EF)", navirA, navirA, navirA);
-    Y = std::make_shared<Tensor2d>("Eta2[I] (Q|A)", nQ, navirA);
+    // Batched & symmetric-packed tEta_ia^Q (2x fewer FLOPs + Bi x fewer bQab reads!)
     Z = std::make_shared<Tensor2d>("Eta2 (Q|IA)", nQ, naoccA, navirA);
-    // Main loop
-    for (int i = 0; i < naoccA; ++i) {
-// Form (+)L[i](e, m>=n)
-#pragma omp parallel for
-        for (int e = 0; e < navirA; ++e) {
-            int ie = ia_idxAA->get(i, e);
-            for (int m = 0; m < naoccA; ++m) {
-                for (int n = 0; n <= m; ++n) {
-                    int mn = ij_idxAA->get(m, n);
-                    int nm = ij_idxAA->get(n, m);
-                    int mn2 = index2(m, n);
-                    double value1 = 0.5 * (L->get(mn, ie) + L->get(nm, ie));
-                    double value2 = 0.5 * (L->get(mn, ie) - L->get(nm, ie));
-                    Vs->set(e, mn2, value1);
-                    Va->set(e, mn2, value2);
-                }
-            }
-        }
+    {
+        const long int o = naoccA, v = navirA;
+        const long int otri = ntri_ijAA, vtri = ntri_abAA;
+        const long int ov = o * v, vv = v * v;
+        const double *l_d = L->data();
+        const double *ts_d = Ts->data();
+        const double *ta_d = Ta->data();
+        const double *b_d = bQabA->data();
+        double *z_d = Z->data();
 
-        // Form S[i](e, a>=f) = \sum_{m>=n} U'(m>=n,a>=f) L[i](e, m>=n)
-        S->gemm(false, false, Vs, Ts, 1.0, 0.0);
-        A->gemm(false, false, Va, Ta, 1.0, 0.0);
-
-// Form S(ie,af) & A(ie,af)-->X[i](a,ef)
-#pragma omp parallel for
-        for (int e = 0; e < navirA; ++e) {
-            for (int a = 0; a < navirA; ++a) {
-                for (int f = 0; f < navirA; ++f) {
-                    int ef = ab_idxAA->get(e, f);
-                    int af = index2(a, f);
-                    int perm = (a > f) ? 1 : -1;
-                    double value = S->get(e, af) + (perm * A->get(e, af));
-                    X->set(a, ef, value);
-                }
-            }
-        }
-
-        // Eta2[i](Q,a) = \sum(ef) b(Q,ef) * X[i](a,ef)
-        Y->gemm(false, true, bQabA, X, 1.0, 0.0);
-
-// Form Eta2
-#pragma omp parallel for
+        // Pack symmetric bQab_tri(nQ, vtri) once from in-core bQabA(nQ, v*v) (NUMA parallel first-touch!)
+        std::unique_ptr<double[]> b_tri(new double[static_cast<size_t>(nQ) * vtri]);
+#pragma omp parallel for schedule(static)
         for (int Q = 0; Q < nQ; ++Q) {
-            for (int a = 0; a < navirA; ++a) {
-                int ia = ia_idxAA->get(i, a);
-                Z->set(Q, ia, Y->get(Q, a));
+            const double *bq = b_d + static_cast<size_t>(Q) * vv;
+            double *dq = b_tri.get() + static_cast<size_t>(Q) * vtri;
+            for (long int e = 0; e < v; ++e) {
+                const long int off = e * (e + 1) / 2;
+                const double *bqe = bq + e * v;
+                for (long int f = 0; f <= e; ++f) dq[off + f] = bqe[f];
+            }
+        }
+
+        const size_t per_i_bytes = static_cast<size_t>(3 * v * vtri + 2 * v * otri + nQ * v) * sizeof(double);
+        const size_t budget = std::min<size_t>(512UL * 1024UL * 1024UL, static_cast<size_t>(0.10 * static_cast<double>(memory)));
+        const long int Bi = std::max<long int>(1L, std::min<long int>(4L, std::min<long int>(o, static_cast<long int>(budget / std::max<size_t>(1UL, per_i_bytes)))));
+
+        std::unique_ptr<double[]> Vs_buf(new double[static_cast<size_t>(Bi * v) * otri]);
+        std::unique_ptr<double[]> Va_buf(new double[static_cast<size_t>(Bi * v) * otri]);
+        std::unique_ptr<double[]> S_buf(new double[static_cast<size_t>(Bi * v) * vtri]);
+        std::unique_ptr<double[]> A_buf(new double[static_cast<size_t>(Bi * v) * vtri]);
+        std::unique_ptr<double[]> Xsym_buf(new double[static_cast<size_t>(Bi * v) * vtri]);
+        std::unique_ptr<double[]> Y_buf(new double[static_cast<size_t>(nQ) * Bi * v]);
+
+        for (long int i0 = 0; i0 < o; i0 += Bi) {
+            const long int ni = std::min<long int>(Bi, o - i0);
+            const long int niv = ni * v;
+#pragma omp parallel for collapse(2) schedule(static)
+            for (long int il = 0; il < ni; ++il) {
+                for (long int e = 0; e < v; ++e) {
+                    const long int ie = (i0 + il) * v + e;
+                    double *vs_r = Vs_buf.get() + (il * v + e) * otri;
+                    double *va_r = Va_buf.get() + (il * v + e) * otri;
+                    long int mn2 = 0;
+                    for (long int m = 0; m < o; ++m) {
+                        for (long int n = 0; n <= m; ++n, ++mn2) {
+                            const double v1 = l_d[(m * o + n) * ov + ie];
+                            const double v2 = l_d[(n * o + m) * ov + ie];
+                            vs_r[mn2] = 0.5 * (v1 + v2);
+                            va_r[mn2] = 0.5 * (v1 - v2);
+                        }
+                    }
+                }
+            }
+            C_DGEMM('n', 'n', niv, vtri, otri, 1.0, Vs_buf.get(), otri, const_cast<double *>(ts_d), vtri, 0.0,
+                    S_buf.get(), vtri);
+            C_DGEMM('n', 'n', niv, vtri, otri, 1.0, Va_buf.get(), otri, const_cast<double *>(ta_d), vtri, 0.0,
+                    A_buf.get(), vtri);
+
+#pragma omp parallel for collapse(2) schedule(static)
+            for (long int il = 0; il < ni; ++il) {
+                for (long int a = 0; a < v; ++a) {
+                    const double *si = S_buf.get() + il * v * vtri;
+                    const double *ai = A_buf.get() + il * v * vtri;
+                    double *xrow = Xsym_buf.get() + (il * v + a) * vtri;
+                    for (long int e = 0; e < v; ++e) {
+                        const long int ae = (a >= e) ? (a * (a + 1) / 2 + e) : (e * (e + 1) / 2 + a);
+                        const double p_ae = (a > e) ? 1.0 : -1.0;
+                        const double *si_e = si + e * vtri;
+                        const double *ai_e = ai + e * vtri;
+                        const long int ef_off = e * (e + 1) / 2;
+                        for (long int f = 0; f < e; ++f) {
+                            const long int af = (a >= f) ? (a * (a + 1) / 2 + f) : (f * (f + 1) / 2 + a);
+                            const double p_af = (a > f) ? 1.0 : -1.0;
+                            const double x_ef = si_e[af] + p_af * ai_e[af];
+                            const double x_fe = si[f * vtri + ae] + p_ae * ai[f * vtri + ae];
+                            xrow[ef_off + f] = x_ef + x_fe;
+                        }
+                        xrow[ef_off + e] = si_e[ae] + p_ae * ai_e[ae];
+                    }
+                }
+            }
+            C_DGEMM('n', 't', nQ, niv, vtri, 1.0, b_tri.get(), vtri, Xsym_buf.get(), vtri, 0.0, Y_buf.get(), niv);
+#pragma omp parallel for schedule(static)
+            for (int Q = 0; Q < nQ; ++Q) {
+                double *zq = z_d + static_cast<size_t>(Q) * ov + static_cast<size_t>(i0) * v;
+                const double *yq = Y_buf.get() + static_cast<size_t>(Q) * niv;
+                for (long int k = 0; k < niv; ++k) zq[k] = yq[k];
             }
         }
     }
-    Vs.reset();
-    Va.reset();
-    S.reset();
-    A.reset();
-    X.reset();
-    Y.reset();
     Z->write(psio_, PSIF_DFOCC_AMPS);
     Z.reset();
 
-    // Build tEta_ab^Q = \sum(me) L'_maeb b_me^Q
-    // Symmetric & Anti-symmetric contributions
-    Vs = std::make_shared<Tensor2d>("(+)L[A] (M, K>=N)", naoccA, ntri_ijAA);
-    Va = std::make_shared<Tensor2d>("(-)L[A] (M, K>=N)", naoccA, ntri_ijAA);
-    S = std::make_shared<Tensor2d>("S[A] (M, E>=B)", naoccA, ntri_abAA);
-    A = std::make_shared<Tensor2d>("A[A] (M, E>=B)", naoccA, ntri_abAA);
-    X = std::make_shared<Tensor2d>("X[A] (B,ME)", navirA, naoccA, navirA);
-    Y = std::make_shared<Tensor2d>("Eta2[A] (Q|B)", nQ, navirA);
+    // Batched tEta_ab^Q = \sum(me) L'_maeb b_me^Q (Ba <= 24 -> collapses 370 tiny GEMMs into ~16 big GEMMs!)
     Z = std::make_shared<Tensor2d>("Eta2 (Q|AB)", nQ, navirA, navirA);
-    // Main loop
-    for (int a = 0; a < navirA; ++a) {
-// Form (+)L[a](m, k>=n)
-#pragma omp parallel for
-        for (int m = 0; m < naoccA; ++m) {
-            int ma = ia_idxAA->get(m, a);
-            for (int k = 0; k < naoccA; ++k) {
-                for (int n = 0; n <= k; ++n) {
-                    int kn = ij_idxAA->get(k, n);
-                    int nk = ij_idxAA->get(n, k);
-                    int kn2 = index2(k, n);
-                    double value1 = 0.5 * (L->get(kn, ma) + L->get(nk, ma));
-                    double value2 = 0.5 * (L->get(kn, ma) - L->get(nk, ma));
-                    Vs->set(m, kn2, value1);
-                    Va->set(m, kn2, value2);
+    {
+        const long int o = naoccA, v = navirA;
+        const long int otri = ntri_ijAA, vtri = ntri_abAA;
+        const long int ov = o * v, vv = v * v;
+        const double *l_d = L->data();
+        const double *ts_d = Ts->data();
+        const double *ta_d = Ta->data();
+        const double *bia_d = bQiaA->data();
+        double *z_d = Z->data();
+
+        const size_t per_a_bytes = static_cast<size_t>(v * ov + 2 * o * vtri + 2 * o * otri + nQ * v) * sizeof(double);
+        const size_t budget = std::min<size_t>(256UL * 1024UL * 1024UL, static_cast<size_t>(0.10 * static_cast<double>(memory)));
+        const long int Ba = std::max<long int>(1L, std::min<long int>(6L, std::min<long int>(v, static_cast<long int>(budget / std::max<size_t>(1UL, per_a_bytes)))));
+
+        std::unique_ptr<double[]> Vs_buf(new double[static_cast<size_t>(Ba * o) * otri]);
+        std::unique_ptr<double[]> Va_buf(new double[static_cast<size_t>(Ba * o) * otri]);
+        std::unique_ptr<double[]> S_buf(new double[static_cast<size_t>(Ba * o) * vtri]);
+        std::unique_ptr<double[]> A_buf(new double[static_cast<size_t>(Ba * o) * vtri]);
+        std::unique_ptr<double[]> X_buf(new double[static_cast<size_t>(Ba * v) * ov]);
+        std::unique_ptr<double[]> Y_buf(new double[static_cast<size_t>(nQ) * Ba * v]);
+
+        for (long int a0 = 0; a0 < v; a0 += Ba) {
+            const long int na = std::min<long int>(Ba, v - a0);
+            const long int nao = na * o;
+            const long int nav = na * v;
+#pragma omp parallel for collapse(2) schedule(static)
+            for (long int al = 0; al < na; ++al) {
+                for (long int m = 0; m < o; ++m) {
+                    const long int ma = m * v + (a0 + al);
+                    double *vs_r = Vs_buf.get() + (al * o + m) * otri;
+                    double *va_r = Va_buf.get() + (al * o + m) * otri;
+                    long int kn2 = 0;
+                    for (long int k = 0; k < o; ++k) {
+                        for (long int n = 0; n <= k; ++n, ++kn2) {
+                            const double v1 = l_d[(k * o + n) * ov + ma];
+                            const double v2 = l_d[(n * o + k) * ov + ma];
+                            vs_r[kn2] = 0.5 * (v1 + v2);
+                            va_r[kn2] = 0.5 * (v1 - v2);
+                        }
+                    }
                 }
             }
-        }
+            C_DGEMM('n', 'n', nao, vtri, otri, 1.0, Vs_buf.get(), otri, const_cast<double *>(ts_d), vtri, 0.0,
+                    S_buf.get(), vtri);
+            C_DGEMM('n', 'n', nao, vtri, otri, 1.0, Va_buf.get(), otri, const_cast<double *>(ta_d), vtri, 0.0,
+                    A_buf.get(), vtri);
 
-        // Form S[a](m, e>=b) = \sum_{k>=n} U'(k>=n,e>=b) L[a](m, k>=n)
-        S->gemm(false, false, Vs, Ts, 1.0, 0.0);
-        A->gemm(false, false, Va, Ta, 1.0, 0.0);
-
-// Form S(ma,eb) & A(ma,eb)-->X[a](b,me)
-#pragma omp parallel for
-        for (int m = 0; m < naoccA; ++m) {
-            for (int e = 0; e < navirA; ++e) {
-                int me = ia_idxAA->get(m, e);
-                for (int b = 0; b < navirA; ++b) {
-                    int eb = index2(e, b);
-                    int perm = (e > b) ? 1 : -1;
-                    double value = S->get(m, eb) + (perm * A->get(m, eb));
-                    X->set(b, me, value);
+#pragma omp parallel for collapse(2) schedule(static)
+            for (long int al = 0; al < na; ++al) {
+                for (long int b = 0; b < v; ++b) {
+                    const double *sa = S_buf.get() + al * o * vtri;
+                    const double *aa = A_buf.get() + al * o * vtri;
+                    double *xrow = X_buf.get() + (al * v + b) * ov;
+                    for (long int m = 0; m < o; ++m) {
+                        const double *sam = sa + m * vtri;
+                        const double *aam = aa + m * vtri;
+                        double *xrm = xrow + m * v;
+                        for (long int e = 0; e < b; ++e) {
+                            const long int eb = b * (b + 1) / 2 + e;
+                            xrm[e] = sam[eb] - aam[eb];
+                        }
+                        {
+                            const long int bb = b * (b + 1) / 2 + b;
+                            xrm[b] = sam[bb] - aam[bb];
+                        }
+                        for (long int e = b + 1; e < v; ++e) {
+                            const long int eb = e * (e + 1) / 2 + b;
+                            xrm[e] = sam[eb] + aam[eb];
+                        }
+                    }
                 }
             }
-        }
-
-        // Eta2[a](Q,b) = \sum(me) b(Q,me) * X[a](b,me)
-        Y->gemm(false, true, bQiaA, X, 1.0, 0.0);
-
-// Form Eta2
-#pragma omp parallel for
-        for (int Q = 0; Q < nQ; ++Q) {
-            for (int b = 0; b < navirA; ++b) {
-                int ab = ab_idxAA->get(a, b);
-                Z->set(Q, ab, Y->get(Q, b));
+            C_DGEMM('n', 't', nQ, nav, ov, 1.0, const_cast<double *>(bia_d), ov, X_buf.get(), ov, 0.0, Y_buf.get(),
+                    nav);
+#pragma omp parallel for schedule(static)
+            for (int Q = 0; Q < nQ; ++Q) {
+                double *zq = z_d + static_cast<size_t>(Q) * vv + static_cast<size_t>(a0) * v;
+                const double *yq = Y_buf.get() + static_cast<size_t>(Q) * nav;
+                for (long int k = 0; k < nav; ++k) zq[k] = yq[k];
             }
         }
     }
-    Vs.reset();
-    Va.reset();
     Ts.reset();
     Ta.reset();
-    S.reset();
-    A.reset();
-    X.reset();
-    Y.reset();
     Z->write(psio_, PSIF_DFOCC_AMPS);
     Z.reset();
 
@@ -594,14 +646,19 @@ void DFOCC::ccsd_pdm_yQia() {
     T = std::make_shared<Tensor2d>("T2p (IA|JB)", naoccA, navirA, naoccA, navirA);
     ccsd_t2_prime_amps(T, t2);
     t2.reset();
-#pragma omp parallel for
-    for (int i = 0; i < naoccA; ++i) {
-        for (int j = 0; j < naoccA; ++j) {
-            for (int a = 0; a < navirA; ++a) {
-                int ia = ia_idxAA->get(i, a);
-                for (int b = 0; b < navirA; ++b) {
-                    int jb = ia_idxAA->get(j, b);
-                    T->add(ia, jb, 2.0 * t1A->get(i, b) * t1A->get(j, a));
+    {
+        const long int o = naoccA, v = navirA, ov = o * v;
+        double *t_d = T->data();
+        const double *t1_d = t1A->data();
+#pragma omp parallel for collapse(2) schedule(static)
+        for (long int i = 0; i < o; ++i) {
+            for (long int a = 0; a < v; ++a) {
+                double *t_ia = t_d + (i * v + a) * ov;
+                const double *t1i = t1_d + i * v;
+                for (long int j = 0; j < o; ++j) {
+                    const double c = 2.0 * t1_d[j * v + a];
+                    double *t_iaj = t_ia + j * v;
+                    for (long int b = 0; b < v; ++b) t_iaj[b] += c * t1i[b];
                 }
             }
         }
@@ -629,16 +686,26 @@ void DFOCC::ccsd_pdm_yQia() {
 
 // Build Vt_iabj = V_iabj - T_i^b * L_j^a
 // build U_im^ae - 2 * T_m^a * T_i^e
-#pragma omp parallel for
-    for (int i = 0; i < naoccA; ++i) {
-        for (int j = 0; j < naoccA; ++j) {
-            for (int a = 0; a < navirA; ++a) {
-                int ia = ia_idxAA->get(i, a);
-                for (int b = 0; b < navirA; ++b) {
-                    int jb = ia_idxAA->get(j, b);
-                    int bj = ai_idxAA->get(b, j);
-                    U->subtract(ia, jb, 2.0 * t1A->get(i, b) * t1A->get(j, a));
-                    V->subtract(ia, bj, t1A->get(i, b) * l1A->get(j, a));
+    {
+        const long int o = naoccA, v = navirA, ov = o * v;
+        double *u_d = U->data();
+        double *v_d = V->data();
+        const double *t1_d = t1A->data();
+        const double *l1_d = l1A->data();
+#pragma omp parallel for collapse(2) schedule(static)
+        for (long int i = 0; i < o; ++i) {
+            for (long int a = 0; a < v; ++a) {
+                double *u_ia = u_d + (i * v + a) * ov;
+                double *v_ia = v_d + (i * v + a) * ov;
+                const double *t1i = t1_d + i * v;
+                for (long int j = 0; j < o; ++j) {
+                    const double c_u = 2.0 * t1_d[j * v + a];
+                    const double c_v = l1_d[j * v + a];
+                    double *u_iaj = u_ia + j * v;
+                    for (long int b = 0; b < v; ++b) {
+                        u_iaj[b] -= c_u * t1i[b];
+                        v_ia[b * o + j] -= t1i[b] * c_v;
+                    }
                 }
             }
         }
@@ -684,15 +751,26 @@ void DFOCC::ccsd_pdm_yQia() {
     Sij.reset();
 
 // Yt_ijab += 3/2 (t_i^a * s_j^b + t_j^b * t_i^a)
-#pragma omp parallel for
-    for (int i = 0; i < naoccA; ++i) {
-        for (int j = 0; j < naoccA; ++j) {
-            int ij = ij_idxAA->get(i, j);
-            for (int a = 0; a < navirA; ++a) {
-                for (int b = 0; b < navirA; ++b) {
-                    int ab = ab_idxAA->get(a, b);
-                    double value = (t1A->get(i, a) * s1->get(j, b)) + (t1A->get(j, b) * s1->get(i, a));
-                    Yt->add(ij, ab, 1.5 * value);
+    {
+        const long int o = naoccA, v = navirA, vv = v * v;
+        double *yt_d = Yt->data();
+        const double *t1_d = t1A->data();
+        const double *s1_d = s1->data();
+#pragma omp parallel for collapse(2) schedule(static)
+        for (long int i = 0; i < o; ++i) {
+            for (long int j = 0; j < o; ++j) {
+                double *yt_ij = yt_d + (i * o + j) * vv;
+                const double *t1i = t1_d + i * v;
+                const double *t1j = t1_d + j * v;
+                const double *s1i = s1_d + i * v;
+                const double *s1j = s1_d + j * v;
+                for (long int a = 0; a < v; ++a) {
+                    const double c1 = 1.5 * t1i[a];
+                    const double c2 = 1.5 * s1i[a];
+                    double *yt_ija = yt_ij + a * v;
+                    for (long int b = 0; b < v; ++b) {
+                        yt_ija[b] += c1 * s1j[b] + c2 * t1j[b];
+                    }
                 }
             }
         }

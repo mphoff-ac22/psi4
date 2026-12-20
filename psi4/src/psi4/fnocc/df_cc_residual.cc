@@ -26,10 +26,14 @@
  * @END LICENSE
  */
 
+#include <cstring>
+#include <vector>
+
 #include "blas.h"
 #include "ccsd.h"
 
 #include "psi4/psi4-dec.h"
+#include "psi4/libpsi4util/process.h"
 #include "psi4/libmints/vector.h"
 #include "psi4/libmints/wavefunction.h"
 #include "psi4/liboptions/liboptions.h"
@@ -43,96 +47,139 @@
 #else
 #define omp_get_wtime() 0.0
 #endif
+#ifdef USING_LAPACK_MKL
+#include <mkl.h>
+#endif
 
 using namespace psi;
 
 namespace psi {
 namespace fnocc {
 
+namespace {
+using ScopedMKLSingleThreadRes = ScopedBlasSingleThread;
+}  // namespace
+
 void DFCoupledCluster::CCResidual() {
-    bool timer = options_.get_bool("CC_TIMINGS");
-    int64_t o = ndoccact;
-    int64_t v = nvirt;
+    const bool timer = options_.get_bool("CC_TIMINGS");
+    const long int o = ndoccact;
+    const long int v = nvirt;
+    const long int oo = o * o;
+    const long int ov = o * v;
+    const long int vv = v * v;
+    const long int oov = oo * v;
+    const long int ovv = o * vv;
+    const long int oovv = oo * vv;
 
-    double start;
-
+    double start = 0.0;
     auto psio = std::make_shared<PSIO>();
+
+    // Ensure (ia|jb) pointer is ready without redundant DGEMMs
+    double* iajb_ptr = nullptr;
+    std::vector<double> iajb_tmp;
+    if (e2iajb_in_core_) {
+        iajb_ptr = E2iajb_buf_.data();
+    } else {
+        iajb_tmp.resize(static_cast<size_t>(oovv));
+        C_DSYRK('U', 'T', ov, nQ, 1.0, Qov, ov, 0.0, iajb_tmp.data(), ov);
+#pragma omp parallel for schedule(static)
+        for (long int p = 0; p < ov; ++p) {
+            for (long int q = p + 1; q < ov; ++q) {
+                iajb_tmp[q * ov + p] = iajb_tmp[p * ov + q];
+            }
+        }
+        iajb_ptr = iajb_tmp.data();
+    }
+
+    // Load t2 once if on disk
+    std::vector<double> t2_disk_buf;
+    if (t2_on_disk) {
+        t2_disk_buf.resize(static_cast<size_t>(oovv));
+        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
+        psio->read_entry(PSIF_DCC_T2, "t2", reinterpret_cast<char*>(t2_disk_buf.data()), oovv * sizeof(double));
+        psio->close(PSIF_DCC_T2, 1);
+        tb = t2_disk_buf.data();
+    }
+
+    // Ensure R2_buf_ is allocated for zero-I/O accumulation
+    if (r2_in_core_) {
+        if (R2_buf_.size() != static_cast<size_t>(oovv)) {
+            R2_buf_.resize(static_cast<size_t>(oovv));
+        }
+    }
+
+    // Compute (ac|ki) = Qvv * Qoo^T ONCE into persistent NUMA-interleaved buffer and share between C2 and D2
+    if (timer) start = omp_get_wtime();
+    if (oovv_int_buf_size_ != static_cast<size_t>(oovv)) {
+        oovv_int_buf_.reset(new double[static_cast<size_t>(oovv)]);
+        oovv_int_buf_size_ = static_cast<size_t>(oovv);
+        double* p = oovv_int_buf_.get();
+#pragma omp parallel for schedule(static, 262144)
+        for (size_t idx = 0; idx < oovv_int_buf_size_; ++idx) p[idx] = 0.0;
+    }
+    double* oovv_int = oovv_int_buf_.get();
+    F_DGEMM('n', 't', vv, oo, nQ, 1.0, Qvv, vv, Qoo, oo, 0.0, oovv_int, vv);
 
     // C2 = -1/2 t(bc,kj) [ (ki|ac) - 1/2 t(ad,li) (kd|lc) ]
     //      +    t(bc,ki) [ (kj|ac) - 1/2 t(ad,lj) (kd|lc) ]
-    if (timer) start = omp_get_wtime();
-    F_DGEMM('n', 't', o * v, o * v, nQ, 1.0, Qov, o * v, Qov, o * v, 0.0, integrals, o * v);
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
-    }
-#pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int i = 0; i < o; i++) {
-            for (int l = 0; l < o; l++) {
-                for (int d = 0; d < v; d++) {
-                    tempt[a * o * o * v + i * o * v + l * v + d] = tb[a * o * o * v + d * o * o + l * o + i];
+#pragma omp parallel for collapse(2) schedule(static)
+    for (long int a = 0; a < v; ++a) {
+        for (long int i = 0; i < o; ++i) {
+            double* dst_ai = tempt + (a * o + i) * ov;
+            for (long int l = 0; l < o; ++l) {
+                double* dst_ail = dst_ai + l * v;
+                const long int base = a * oov + l * o + i;
+                for (long int d = 0; d < v; ++d) {
+                    dst_ail[d] = tb[base + d * oo];
                 }
             }
         }
     }
-#pragma omp parallel for schedule(static)
-    for (int l = 0; l < o; l++) {
-        for (int d = 0; d < v; d++) {
-            for (int k = 0; k < o; k++) {
-                for (int c = 0; c < v; c++) {
-                    tempv[l * o * v * v + d * o * v + k * v + c] = integrals[k * o * v * v + d * o * v + l * v + c];
+#pragma omp parallel for collapse(2) schedule(static)
+    for (long int l = 0; l < o; ++l) {
+        for (long int d = 0; d < v; ++d) {
+            double* dst_ld = tempv + (l * v + d) * ov;
+            for (long int k = 0; k < o; ++k) {
+                const double* src_kd = iajb_ptr + (k * v + d) * ov + l * v;
+                std::memcpy(dst_ld + k * v, src_kd, v * sizeof(double));
+            }
+        }
+    }
+    F_DGEMM('n', 'n', ov, ov, ov, -0.5, tempv, ov, tempt, ov, 0.0, integrals, ov);
+#pragma omp parallel for collapse(2) schedule(static)
+    for (long int a = 0; a < v; ++a) {
+        for (long int i = 0; i < o; ++i) {
+            double* dst_ai = integrals + (a * o + i) * ov;
+            for (long int k = 0; k < o; ++k) {
+                const double* src_kia = oovv_int + (k * o + i) * vv + a * v;
+                double* dst_aik = dst_ai + k * v;
+                for (long int c = 0; c < v; ++c) {
+                    dst_aik[c] += src_kia[c];
                 }
             }
         }
     }
-    F_DGEMM('n', 'n', o * v, o * v, o * v, -0.5, tempv, o * v, tempt, o * v, 0.0, integrals, o * v);
-    F_DGEMM('n', 't', v * v, o * o, nQ, 1.0, Qvv, v * v, Qoo, o * o, 0.0, tempv, v * v);
-#pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int i = 0; i < o; i++) {
-            for (int k = 0; k < o; k++) {
-                for (int c = 0; c < v; c++) {
-                    integrals[a * o * o * v + i * o * v + k * v + c] += tempv[k * o * v * v + i * v * v + a * v + c];
+    // Note: tempt already holds tb[b, c, k, j] sorted as (b, j, k, c) from above!
+    F_DGEMM('t', 'n', ov, ov, ov, -1.0, integrals, ov, tempt, ov, 0.0, tempv, ov);
+    double* r2_dst = r2_in_core_ ? R2_buf_.data() : tempt;
+#pragma omp parallel for collapse(2) schedule(static)
+    for (long int a = 0; a < v; ++a) {
+        for (long int b = 0; b < v; ++b) {
+            double* dst_ab = r2_dst + (a * v + b) * oo;
+            const double* src_b = tempv + b * oov;
+            for (long int i = 0; i < o; ++i) {
+                const double* src_bi_a = src_b + i * ov + a * o;
+                for (long int j = 0; j < o; ++j) {
+                    dst_ab[i * o + j] = 0.5 * src_b[j * ov + a * o + i] + src_bi_a[j];
                 }
             }
         }
     }
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
+    if (!r2_in_core_) {
+        psio->open(PSIF_DCC_R2, PSIO_OPEN_NEW);
+        psio->write_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(tempt), oovv * sizeof(double));
+        psio->close(PSIF_DCC_R2, 1);
     }
-#pragma omp parallel for schedule(static)
-    for (int b = 0; b < v; b++) {
-        for (int j = 0; j < o; j++) {
-            for (int k = 0; k < o; k++) {
-                for (int c = 0; c < v; c++) {
-                    tempt[b * o * o * v + j * o * v + k * v + c] = tb[b * o * o * v + c * o * o + k * o + j];
-                }
-            }
-        }
-    }
-    F_DGEMM('t', 'n', o * v, o * v, o * v, -1.0, integrals, o * v, tempt, o * v, 0.0, tempv, o * v);
-#pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int b = 0; b < v; b++) {
-            for (int i = 0; i < o; i++) {
-                for (int j = 0; j < o; j++) {
-                    tempt[a * o * o * v + b * o * o + i * o + j] = 0.5 * tempv[b * o * o * v + j * o * v + a * o + i] +
-                                                                   tempv[b * o * o * v + i * o * v + a * o + j];
-                }
-            }
-        }
-    }
-
-    // first contribution to residual
-    psio->open(PSIF_DCC_R2, PSIO_OPEN_NEW);
-    psio->write_entry(PSIF_DCC_R2, "residual", (char*)&tempt[0], o * o * v * v * sizeof(double));
-    psio->close(PSIF_DCC_R2, 1);
     if (timer) {
         outfile->Printf("\n");
         outfile->Printf("        C2 = -1/2 t(b,c,k,j) [ (ki|ac) - 1/2 t(a,d,l,i) (kd|lc) ]\n");
@@ -142,198 +189,209 @@ void DFCoupledCluster::CCResidual() {
     }
 
     // D2: 1/2 U(b,c,j,k) [ L(a,i,k,c) + 1/2 U(a,d,i,l) L(l,d,k,c) ]
-    F_DGEMM('n', 't', o * v, o * v, nQ, 1.0, Qov, o * v, Qov, o * v, 0.0, integrals, o * v);
-    C_DCOPY(o * o * v * v, integrals, 1, tempv, 1);
-#pragma omp parallel for schedule(static)
-    for (int l = 0; l < o; l++) {
-        for (int d = 0; d < v; d++) {
-            for (int k = 0; k < o; k++) {
-                for (int c = 0; c < v; c++) {
-                    tempv[l * o * v * v + d * o * v + k * v + c] -=
-                        0.5 * integrals[l * o * v * v + c * o * v + k * v + d];
+    // Tile (d, c) per (l, k) so both iajb[l,d,k,c] and iajb[l,c,k,d] stay L1-resident!
+#pragma omp parallel for collapse(2) schedule(static)
+    for (long int l = 0; l < o; ++l) {
+        for (long int k = 0; k < o; ++k) {
+            for (long int d0 = 0; d0 < v; d0 += 32) {
+                const long int d1 = std::min<long int>(v, d0 + 32);
+                for (long int c0 = 0; c0 < v; c0 += 32) {
+                    const long int c1 = std::min<long int>(v, c0 + 32);
+                    for (long int d = d0; d < d1; ++d) {
+                        double* dst_ldk = tempv + (l * v + d) * ov + k * v;
+                        const double* src1 = iajb_ptr + (l * v + d) * ov + k * v;
+                        for (long int c = c0; c < c1; ++c) {
+                            dst_ldk[c] = src1[c] - 0.5 * iajb_ptr[(l * v + c) * ov + k * v + d];
+                        }
+                    }
                 }
             }
         }
     }
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&integrals[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = integrals;
-    }
-#pragma omp parallel for schedule(static)
-    for (int l = 0; l < o; l++) {
-        for (int d = 0; d < v; d++) {
-            for (int a = 0; a < v; a++) {
-                for (int i = 0; i < o; i++) {
-                    tempt[l * o * v * v + d * o * v + a * o + i] =
-                        2.0 * tb[a * o * o * v + d * o * o + i * o + l] - tb[a * o * o * v + d * o * o + l * o + i];
+#pragma omp parallel for collapse(2) schedule(static)
+    for (long int l = 0; l < o; ++l) {
+        for (long int d = 0; d < v; ++d) {
+            double* dst = tempt + (l * v + d) * ov;
+            for (long int a = 0; a < v; ++a) {
+                const double* t_ad = tb + (a * v + d) * oo;
+                double* dst_a = dst + a * o;
+                for (long int i = 0; i < o; ++i) {
+                    dst_a[i] = 2.0 * t_ad[i * o + l] - t_ad[l * o + i];
                 }
             }
         }
     }
-    F_DGEMM('n', 't', o * v, o * v, o * v, 1.0, tempv, o * v, tempt, o * v, 0.0, integrals, o * v);
-    psio->open(PSIF_DCC_QSO, PSIO_OPEN_OLD);
-    psio->read_entry(PSIF_DCC_QSO, "qvo", (char*)&tempv[0], nQ * o * v * sizeof(double));
-    psio->close(PSIF_DCC_QSO, 1);
-    F_DGEMM('n', 't', o * v, o * v, nQ, 2.0, Qov, o * v, tempv, o * v, 1.0, integrals, o * v);
-    F_DGEMM('n', 't', o * o, v * v, nQ, -1.0, Qoo, o * o, Qvv, v * v, 0.0, tempv, o * o);
-#pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int i = 0; i < o; i++) {
-            for (int k = 0; k < o; k++) {
-                for (int c = 0; c < v; c++) {
-                    integrals[a * o * o * v + i * o * v + k * v + c] += tempv[a * o * o * v + c * o * o + k * o + i];
+    F_DGEMM('n', 't', ov, ov, ov, 1.0, tempv, ov, tempt, ov, 0.0, integrals, ov);
+    // Add 2 * Qov * qvo^T using in-core qvo_buf_ (zero disk read!)
+    double* qvo_ptr = qvo_buf_.data();
+    if (!qvo_in_core_) {
+        psio->open(PSIF_DCC_QSO, PSIO_OPEN_OLD);
+        psio->read_entry(PSIF_DCC_QSO, "qvo", reinterpret_cast<char*>(tempv), nQ * ov * sizeof(double));
+        psio->close(PSIF_DCC_QSO, 1);
+        qvo_ptr = tempv;
+    }
+    F_DGEMM('n', 't', ov, ov, nQ, 2.0, Qov, ov, qvo_ptr, ov, 1.0, integrals, ov);
+    // Subtract (ki|ac) reusing oovv_int already computed in C2!
+#pragma omp parallel for collapse(2) schedule(static)
+    for (long int a = 0; a < v; ++a) {
+        for (long int i = 0; i < o; ++i) {
+            double* dst_ai = integrals + (a * o + i) * ov;
+            for (long int k = 0; k < o; ++k) {
+                const double* src_kia = oovv_int + (k * o + i) * vv + a * v;
+                double* dst_aik = dst_ai + k * v;
+                for (long int c = 0; c < v; ++c) {
+                    dst_aik[c] -= src_kia[c];
                 }
             }
         }
     }
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
-    }
-#pragma omp parallel for schedule(static)
-    for (int k = 0; k < o; k++) {
-        for (int c = 0; c < v; c++) {
-            for (int b = 0; b < v; b++) {
-                for (int j = 0; j < o; j++) {
-                    tempt[k * o * v * v + c * o * v + b * o + j] =
-                        2.0 * tb[b * o * o * v + c * o * o + j * o + k] - tb[b * o * o * v + c * o * o + k * o + j];
+
+    // Note: tempt already holds U(k,c,b,j) = 2*tb[b,c,j,k] - tb[b,c,k,j] from lines above!
+    F_DGEMM('n', 'n', ov, ov, ov, 0.5, tempt, ov, integrals, ov, 0.0, tempv, ov);
+    if (r2_in_core_) {
+#pragma omp parallel for collapse(2) schedule(static)
+        for (long int a = 0; a < v; ++a) {
+            for (long int b = 0; b < v; ++b) {
+                double* dst_ab = R2_buf_.data() + (a * v + b) * oo;
+                for (long int i = 0; i < o; ++i) {
+                    const double* src_aib = tempv + (a * o + i) * ov + b * o;
+                    double* dst_abi = dst_ab + i * o;
+                    for (long int j = 0; j < o; ++j) {
+                        dst_abi[j] += src_aib[j];
+                    }
                 }
             }
         }
-    }
-    F_DGEMM('n', 'n', o * v, o * v, o * v, 0.5, tempt, o * v, integrals, o * v, 0.0, tempv, o * v);
-#pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int b = 0; b < v; b++) {
-            for (int i = 0; i < o; i++) {
-                for (int j = 0; j < o; j++) {
-                    tempt[a * o * o * v + b * o * o + i * o + j] = tempv[a * o * o * v + i * o * v + b * o + j];
+    } else {
+        psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
+        psio->read_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(integrals), oovv * sizeof(double));
+#pragma omp parallel for collapse(2) schedule(static)
+        for (long int a = 0; a < v; ++a) {
+            for (long int b = 0; b < v; ++b) {
+                double* dst_ab = integrals + (a * v + b) * oo;
+                for (long int i = 0; i < o; ++i) {
+                    const double* src_aib = tempv + (a * o + i) * ov + b * o;
+                    double* dst_abi = dst_ab + i * o;
+                    for (long int j = 0; j < o; ++j) {
+                        dst_abi[j] += src_aib[j];
+                    }
                 }
             }
         }
+        psio->write_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(integrals), oovv * sizeof(double));
+        psio->close(PSIF_DCC_R2, 1);
     }
-    psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
-    psio->read_entry(PSIF_DCC_R2, "residual", (char*)&tempv[0], o * o * v * v * sizeof(double));
-    C_DAXPY(o * o * v * v, 1.0, tempv, 1, tempt, 1);
-    psio->write_entry(PSIF_DCC_R2, "residual", (char*)&tempt[0], o * o * v * v * sizeof(double));
-    psio->close(PSIF_DCC_R2, 1);
     if (timer) {
         outfile->Printf("        D2 =  1/2 U(b,c,j,k) [ L(a,i,k,c) + 1/2 U(a,d,i,l) L(l,d,k,c) ] %6.2lf\n",
                         omp_get_wtime() - start);
         start = omp_get_wtime();
     }
 
-    // E2 a: t(ac,ij) [ F(bc) - U(bd,kl) (ld|kc) ]
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
-    }
-    C_DCOPY(o * o * v * v, tb, 1, tempt, 1);
+    // Compute 3-index intermediate Y(q, d, i) = sum_{k,c} U(c, d, k, i) * Qov(q, k, c) ONCE
+    if (Y_Qdi_buf_.size() != static_cast<size_t>(nQ) * ov) Y_Qdi_buf_.resize(static_cast<size_t>(nQ) * ov);
+    auto& Y_Qdi = Y_Qdi_buf_;
+    C_DGEMM('n', 'n', nQ, ov, ov, 1.0, Qov, ov, tempt, ov, 0.0, Y_Qdi.data(), ov);
+
+    // E2a: Fab_eff(b, c) = Fab(b, c) - sum_{q, k} Y_Qdi(q, b, k) * Qov(q, k, c)
+    {
+        if (Y_pack_buf_.size() != static_cast<size_t>(v) * nQ * o) Y_pack_buf_.resize(static_cast<size_t>(v) * nQ * o);
+        auto& Y_pack = Y_pack_buf_;
 #pragma omp parallel for schedule(static)
-    for (int b = 0; b < v; b++) {
-        for (int d = 0; d < v; d++) {
-            for (int k = 0; k < o; k++) {
-                C_DAXPY(o, -0.5, tb + b * o * o * v + d * o * o + k, o, tempt + b * o * o * v + d * o * o + k * o, 1);
+        for (long int b = 0; b < v; ++b) {
+            double* dst = Y_pack.data() + b * (nQ * o);
+            for (long int q = 0; q < nQ; ++q) {
+                std::memcpy(dst + q * o, Y_Qdi.data() + (static_cast<size_t>(q) * v + b) * o, o * sizeof(double));
             }
         }
+        C_DGEMM('n', 'n', v, v, nQ * o, -1.0, Y_pack.data(), nQ * o, Qov, v, 1.0, Fab, v);
     }
-    F_DGEMM('n', 't', o * v, o * v, nQ, 1.0, Qov, o * v, Qov, o * v, 0.0, integrals, o * v);
+
+    // Apply E2a directly to R2 without transposing tb: R2[a, b, ij] += sum_c Fab[b, c] * tb[a, c, ij]
+    if (r2_in_core_) {
+        ScopedMKLSingleThreadRes mkl_guard;
 #pragma omp parallel for schedule(static)
-    for (int c = 0; c < v; c++) {
-        for (int d = 0; d < v; d++) {
-            for (int k = 0; k < o; k++) {
-                for (int l = 0; l < o; l++) {
-                    tempv[c * o * o * v + d * o * o + k * o + l] = integrals[l * o * v * v + d * o * v + k * v + c];
-                }
+        for (long int a = 0; a < v; ++a) {
+            C_DGEMM('n', 'n', v, oo, v, 1.0, Fab, v, tb + a * oov, oo, 1.0, R2_buf_.data() + a * oov, oo);
+        }
+    } else {
+        psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
+        psio->read_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(tempt), oovv * sizeof(double));
+        {
+            ScopedMKLSingleThreadRes mkl_guard;
+#pragma omp parallel for schedule(static)
+            for (long int a = 0; a < v; ++a) {
+                C_DGEMM('n', 'n', v, oo, v, 1.0, Fab, v, tb + a * oov, oo, 1.0, tempt + a * oov, oo);
             }
         }
+        psio->write_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(tempt), oovv * sizeof(double));
+        psio->close(PSIF_DCC_R2, 1);
     }
-    // overwriting Fab here, but it gets rebuilt every iteration anyway.
-    F_DGEMM('t', 'n', v, v, o * o * v, -2.0, tempv, o * o * v, tempt, o * o * v, 1.0, Fab, v);
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
-    }
-#pragma omp parallel for schedule(static)
-    for (int c = 0; c < v; c++) {
-        for (int a = 0; a < v; a++) {
-            for (int i = 0; i < o; i++) {
-                for (int j = 0; j < o; j++) {
-                    tempt[c * o * o * v + a * o * o + i * o + j] = tb[a * o * o * v + c * o * o + i * o + j];
-                }
-            }
-        }
-    }
-    F_DGEMM('n', 'n', o * o * v, v, v, 1.0, tempt, o * o * v, Fab, v, 0.0, tempv, o * o * v);
-#pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int b = 0; b < v; b++) {
-            for (int i = 0; i < o; i++) {
-                for (int j = 0; j < o; j++) {
-                    tempt[a * o * o * v + b * o * o + i * o + j] = tempv[b * o * o * v + a * o * o + i * o + j];
-                }
-            }
-        }
-    }
-    psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
-    psio->read_entry(PSIF_DCC_R2, "residual", (char*)&tempv[0], o * o * v * v * sizeof(double));
-    C_DAXPY(o * o * v * v, 1.0, tempv, 1, tempt, 1);
-    psio->write_entry(PSIF_DCC_R2, "residual", (char*)&tempt[0], o * o * v * v * sizeof(double));
-    psio->close(PSIF_DCC_R2, 1);
     if (timer) {
         outfile->Printf("        E2 =      t(a,c,i,j) [ F(b,c) - U(b,d,k,l) (ld|kc) ]            %6.2lf\n",
                         omp_get_wtime() - start);
         start = omp_get_wtime();
     }
 
-    // E2 b: -t(a,b,i,k) [ F(kj) - U(c,d,l,j) (kd|lc) ]
-    // note that (kd|lc) should still be in integrals buffer
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
-    }
+    // E2b: Fij_eff(k, j) = Fij(k, j) + sum_{q, d} Qov(q, k, d) * Y_Qdi(q, d, j)
+    {
+        if (Qov_pack_buf_.size() != static_cast<size_t>(o) * nQ * v) Qov_pack_buf_.resize(static_cast<size_t>(o) * nQ * v);
+        auto& Qov_pack = Qov_pack_buf_;
 #pragma omp parallel for schedule(static)
-    for (int j = 0; j < o; j++) {
-        for (int d = 0; d < v; d++) {
-            for (int l = 0; l < o; l++) {
-                for (int c = 0; c < v; c++) {
-                    tempt[j * o * v * v + d * o * v + l * v + c] =
-                        (2.0 * tb[c * o * o * v + d * o * o + l * o + j] - tb[c * o * o * v + d * o * o + j * o + l]);
+        for (long int k = 0; k < o; ++k) {
+            double* dst = Qov_pack.data() + k * (nQ * v);
+            for (long int q = 0; q < nQ; ++q) {
+                std::memcpy(dst + q * v, Qov + (static_cast<size_t>(q) * o + k) * v, v * sizeof(double));
+            }
+        }
+        C_DGEMM('n', 'n', o, o, nQ * v, 1.0, Qov_pack.data(), nQ * v, Y_Qdi.data(), o, 1.0, Fij, o);
+    }
+
+    // Apply E2b: R2[a, b, i, j] -= sum_k Fij[k, j] * tb[a, b, i, k], then symmetrize R2 = R2 + P(ia,jb) R2
+    if (r2_in_core_) {
+        F_DGEMM('n', 'n', o, ovv, o, -1.0, Fij, o, tb, o, 1.0, R2_buf_.data(), o);
+#pragma omp parallel for schedule(static)
+        for (long int a = 0; a < v; ++a) {
+            // Diagonal a == b
+            double* r_aa = R2_buf_.data() + (a * v + a) * oo;
+            for (long int i = 0; i < o; ++i) {
+                r_aa[i * o + i] *= 2.0;
+                for (long int j = i + 1; j < o; ++j) {
+                    double s = r_aa[i * o + j] + r_aa[j * o + i];
+                    r_aa[i * o + j] = s;
+                    r_aa[j * o + i] = s;
+                }
+            }
+            // Off-diagonal b > a
+            for (long int b = a + 1; b < v; ++b) {
+                double* r_ab = R2_buf_.data() + (a * v + b) * oo;
+                double* r_ba = R2_buf_.data() + (b * v + a) * oo;
+                for (long int i = 0; i < o; ++i) {
+                    for (long int j = 0; j < o; ++j) {
+                        double s = r_ab[i * o + j] + r_ba[j * o + i];
+                        r_ab[i * o + j] = s;
+                        r_ba[j * o + i] = s;
+                    }
                 }
             }
         }
-    }
-    // overwriting Fij here, but it gets rebuilt every iteration anyway.
-    F_DGEMM('t', 'n', o, o, o * v * v, 1.0, tempt, o * v * v, integrals, o * v * v, 1.0, Fij, o);
-
-    psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
-    psio->read_entry(PSIF_DCC_R2, "residual", (char*)&tempt[0], o * o * v * v * sizeof(double));
-    F_DGEMM('n', 'n', o, o * v * v, o, -1.0, Fij, o, tb, o, 1.0, tempt, o);
-
-    // R2 = R2 + P(ia,jb) R2
-    C_DCOPY(o * o * v * v, tempt, 1, integrals, 1);
+    } else {
+        psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
+        psio->read_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(tempt), oovv * sizeof(double));
+        F_DGEMM('n', 'n', o, ovv, o, -1.0, Fij, o, tb, o, 1.0, tempt, o);
 #pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int b = 0; b < v; b++) {
-            for (int i = 0; i < o; i++) {
-                for (int j = 0; j < o; j++) {
-                    integrals[a * o * o * v + b * o * o + i * o + j] += tempt[b * o * o * v + a * o * o + j * o + i];
+        for (long int a = 0; a < v; ++a) {
+            for (long int b = 0; b < v; ++b) {
+                for (long int i = 0; i < o; ++i) {
+                    for (long int j = 0; j < o; ++j) {
+                        integrals[a * oov + b * oo + i * o + j] =
+                            tempt[a * oov + b * oo + i * o + j] + tempt[b * oov + a * oo + j * o + i];
+                    }
                 }
             }
         }
+        psio->write_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(integrals), oovv * sizeof(double));
+        psio->close(PSIF_DCC_R2, 1);
     }
-    psio->write_entry(PSIF_DCC_R2, "residual", (char*)&integrals[0], o * o * v * v * sizeof(double));
-    psio->close(PSIF_DCC_R2, 1);
     if (timer) {
         outfile->Printf("                - t(a,b,i,k) [ F(k,j) - U(c,d,l,j) (kd|lc) ]            %6.2lf\n",
                         omp_get_wtime() - start);
@@ -341,80 +399,75 @@ void DFCoupledCluster::CCResidual() {
     }
 
     // B2 = t(ab,kl) [ (ki|lj) + t(cd,ij) (kc|ld) ]
-    F_DGEMM('n', 't', o * v, o * v, nQ, 1.0, Qov, o * v, Qov, o * v, 0.0, integrals, o * v);
+    // Also save W_mnij_buf_[k,l,i,j] = sum_{cd} t(cd,ij) (kc|ld) for Vabcd1 t1 dressing!
 #pragma omp parallel for schedule(static)
-    for (int k = 0; k < o; k++) {
-        for (int l = 0; l < o; l++) {
-            for (int c = 0; c < v; c++) {
-                for (int d = 0; d < v; d++) {
-                    tempv[k * o * v * v + l * v * v + c * v + d] = integrals[k * v * v * o + c * o * v + l * v + d];
+    for (long int k = 0; k < o; ++k) {
+        for (long int l = 0; l < o; ++l) {
+            double* dst = tempv + (k * o + l) * vv;
+            for (long int c = 0; c < v; ++c) {
+                std::memcpy(dst + c * v, iajb_ptr + (k * v + c) * ov + l * v, v * sizeof(double));
+            }
+        }
+    }
+    W_mnij_buf_.assign(static_cast<size_t>(oo) * oo, 0.0);
+    F_DGEMM('n', 'n', oo, oo, vv, 1.0, tb, oo, tempv, vv, 0.0, W_mnij_buf_.data(), oo);
+
+    F_DGEMM('n', 't', oo, oo, nQ, 1.0, Qoo, oo, Qoo, oo, 0.0, integrals, oo);
+#pragma omp parallel for schedule(static)
+    for (long int k = 0; k < o; ++k) {
+        for (long int l = 0; l < o; ++l) {
+            double* dst = tempt + (k * o + l) * oo;
+            const double* wkl = W_mnij_buf_.data() + (k * o + l) * oo;
+            for (long int i = 0; i < o; ++i) {
+                for (long int j = 0; j < o; ++j) {
+                    dst[i * o + j] = integrals[k * o * oo + i * oo + l * o + j] + wkl[i * o + j];
                 }
             }
         }
     }
-    F_DGEMM('n', 't', o * o, o * o, nQ, 1.0, Qoo, o * o, Qoo, o * o, 0.0, integrals, o * o);
-#pragma omp parallel for schedule(static)
-    for (int k = 0; k < o; k++) {
-        for (int i = 0; i < o; i++) {
-            for (int l = 0; l < o; l++) {
-                for (int j = 0; j < o; j++) {
-                    tempt[k * o * o * o + l * o * o + i * o + j] = integrals[k * o * o * o + i * o * o + l * o + j];
-                }
-            }
-        }
+    if (r2_in_core_) {
+        F_DGEMM('n', 'n', oo, vv, oo, 1.0, tempt, oo, tb, oo, 1.0, R2_buf_.data(), oo);
+    } else {
+        F_DGEMM('n', 'n', oo, vv, oo, 1.0, tempt, oo, tb, oo, 0.0, integrals, oo);
+        psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
+        psio->read_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(tempt), oovv * sizeof(double));
+        C_DAXPY(oovv, 1.0, tempt, 1, integrals, 1);
+        psio->write_entry(PSIF_DCC_R2, "residual", reinterpret_cast<char*>(integrals), oovv * sizeof(double));
+        psio->close(PSIF_DCC_R2, 1);
     }
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&integrals[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = integrals;
-    }
-    F_DGEMM('n', 'n', o * o, o * o, v * v, 1.0, tb, o * o, tempv, v * v, 1.0, tempt, o * o);
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
-    }
-    F_DGEMM('n', 'n', o * o, v * v, o * o, 1.0, tempt, o * o, tb, o * o, 0.0, integrals, o * o);
-
-    psio->open(PSIF_DCC_R2, PSIO_OPEN_OLD);
-    psio->read_entry(PSIF_DCC_R2, "residual", (char*)&tempt[0], o * o * v * v * sizeof(double));
-    C_DAXPY(o * o * v * v, 1.0, tempt, 1, integrals, 1);
-    psio->write_entry(PSIF_DCC_R2, "residual", (char*)&integrals[0], o * o * v * v * sizeof(double));
-    psio->close(PSIF_DCC_R2, 1);
-
     if (timer) {
         outfile->Printf("        B2 =      t(a,b,k,l) [ (ki|lj) + t(c,d,i,j) (kc|ld) ]           %6.2lf\n",
                         omp_get_wtime() - start);
         start = omp_get_wtime();
     }
 
-    // now singles residual:
-
+    // Singles residual:
     // D1: F(ai)
-    C_DCOPY(o * v, Fai, 1, w1, 1);
+    std::memcpy(w1, Fai, ov * sizeof(double));
 
-// A1 (G):  U(c,d,k,l) (ad|kc)
-#pragma omp parallel for schedule(static)
-    for (int d = 0; d < v; d++) {
-        for (int i = 0; i < o; i++) {
-            for (int k = 0; k < o; k++) {
-                for (int c = 0; c < v; c++) {
-                    tempt[d * o * o * v + i * o * v + k * v + c] =
-                        (2.0 * tb[c * o * o * v + d * o * o + k * o + i] - tb[c * o * o * v + d * o * o + i * o + k]);
-                }
+    // A1: w1[a, i] += sum_{q, d} Qvv(q, a, d) * Y_Qdi(q, d, i)  (zero Qvv transpose!)
+    {
+        int nthreads = 1;
+#ifdef _OPENMP
+        nthreads = Process::environment.get_n_threads();
+#endif
+        std::vector<std::vector<double>> w1_thr(nthreads, std::vector<double>(ov, 0.0));
+        {
+            ScopedMKLSingleThreadRes mkl_guard;
+#pragma omp parallel for schedule(static) num_threads(nthreads)
+            for (long int q = 0; q < nQ; ++q) {
+                int tid = 0;
+#ifdef _OPENMP
+                tid = omp_get_thread_num();
+#endif
+                C_DGEMM('n', 'n', v, o, v, 1.0, Qvv + static_cast<size_t>(q) * vv, v,
+                        Y_Qdi.data() + static_cast<size_t>(q) * ov, o, 1.0, w1_thr[tid].data(), o);
             }
         }
-    }
-    F_DGEMM('t', 'n', o * v, nQ, o * v, 1.0, tempt, o * v, Qov, o * v, 0.0, tempv, o * v);
-#pragma omp parallel for schedule(static)
-    for (int q = 0; q < nQ; q++) {
-        for (int a = 0; a < v; a++) {
-            C_DCOPY(v, Qvv + q * v * v + a * v, 1, integrals + q * v * v + a, v);
+        for (int tid = 0; tid < nthreads; ++tid) {
+            C_DAXPY(ov, 1.0, w1_thr[tid].data(), 1, w1, 1);
         }
     }
-    F_DGEMM('n', 't', o, v, v * nQ, 1.0, tempv, o, integrals, v, 1.0, w1, o);
 
     if (timer) {
         outfile->Printf("        A1 =      U(c,d,k,l) (ad|kc)                                    %6.2lf\n",
@@ -422,34 +475,33 @@ void DFCoupledCluster::CCResidual() {
         start = omp_get_wtime();
     }
 
-    // B1 (H): -U(a,c,k,l) (ki|lc)
-    F_DGEMM('n', 't', o * v, o * o, nQ, 1.0, Qov, o * v, Qoo, o * o, 0.0, integrals, o * v);
+    // B1: -U(a,c,k,l) (ki|lc)
+    F_DGEMM('n', 't', ov, oo, nQ, 1.0, Qov, ov, Qoo, oo, 0.0, integrals, ov);
 #pragma omp parallel for schedule(static)
-    for (int i = 0; i < o; i++) {
-        for (int c = 0; c < v; c++) {
-            for (int k = 0; k < o; k++) {
-                for (int l = 0; l < o; l++) {
-                    tempv[i * o * o * v + c * o * o + k * o + l] = integrals[k * o * o * v + i * o * v + l * v + c];
+    for (long int i = 0; i < o; ++i) {
+        for (long int c = 0; c < v; ++c) {
+            double* dst = tempv + (i * v + c) * oo;
+            for (long int k = 0; k < o; ++k) {
+                const double* src_ki = integrals + (k * o + i) * ov;
+                for (long int l = 0; l < o; ++l) {
+                    dst[k * o + l] = src_ki[l * v + c];
                 }
             }
         }
     }
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&integrals[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = integrals;
-    }
-    C_DCOPY(o * o * v * v, tb, 1, tempt, 1);
 #pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int c = 0; c < v; c++) {
-            for (int k = 0; k < o; k++) {
-                C_DAXPY(o, -0.5, tb + a * o * o * v + c * o * o + k, o, tempt + a * o * o * v + c * o * o + k * o, 1);
+    for (long int a = 0; a < v; ++a) {
+        for (long int c = 0; c < v; ++c) {
+            const double* src = tb + (a * v + c) * oo;
+            double* dst = tempt + (a * v + c) * oo;
+            for (long int k = 0; k < o; ++k) {
+                for (long int l = 0; l < o; ++l) {
+                    dst[k * o + l] = src[k * o + l] - 0.5 * src[l * o + k];
+                }
             }
         }
     }
-    F_DGEMM('t', 'n', o, v, o * o * v, -2.0, tempv, o * o * v, tempt, o * o * v, 1.0, w1, o);
+    F_DGEMM('t', 'n', o, v, oov, -2.0, tempv, oov, tempt, oov, 1.0, w1, o);
 
     if (timer) {
         outfile->Printf("        B1 =    - U(a,c,k,l) (ki|lc)                                    %6.2lf\n",
@@ -457,21 +509,16 @@ void DFCoupledCluster::CCResidual() {
         start = omp_get_wtime();
     }
 
-    // C1
-    if (t2_on_disk) {
-        psio->open(PSIF_DCC_T2, PSIO_OPEN_OLD);
-        psio->read_entry(PSIF_DCC_T2, "t2", (char*)&tempv[0], o * o * v * v * sizeof(double));
-        psio->close(PSIF_DCC_T2, 1);
-        tb = tempv;
-    }
+    // C1: w1[a, i] += sum_{k,c} Fia[k, c] * (2*t[a,c,i,k] - t[a,c,k,i])
 #pragma omp parallel for schedule(static)
-    for (int a = 0; a < v; a++) {
-        for (int i = 0; i < o; i++) {
+    for (long int a = 0; a < v; ++a) {
+        for (long int i = 0; i < o; ++i) {
             double dum = 0.0;
-            for (int k = 0; k < o; k++) {
-                for (int c = 0; c < v; c++) {
-                    dum += Fia[k * v + c] * (2.0 * tb[a * o * o * v + c * o * o + i * o + k] -
-                                             tb[a * o * o * v + c * o * o + k * o + i]);
+            for (long int c = 0; c < v; ++c) {
+                const double* t_ac = tb + (a * v + c) * oo;
+                const double* t_aci = t_ac + i * o;
+                for (long int k = 0; k < o; ++k) {
+                    dum += Fia[k * v + c] * (2.0 * t_aci[k] - t_ac[k * o + i]);
                 }
             }
             w1[a * o + i] += dum;
@@ -492,5 +539,5 @@ void DFCoupledCluster::CCResidual() {
                         omp_get_wtime() - start);
     }
 }
-}
-}
+}  // namespace fnocc
+}  // namespace psi

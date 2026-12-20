@@ -1091,7 +1091,7 @@ void DFOCC::ccsd_t_manager() {
         // Memory for triples: 2*O^2V^2 + 5*V^3 + O^3V + V^2N + V^3/2
         cost_amp1 = 0.0;
         cost_amp1 = 2.0 * (long long int)naoccA * (long long int)naoccA * (long long int)navirA * (long long int)navirA;
-        cost_amp1 += 5.0 * (long long int)naoccA * (long long int)navirA * (long long int)navirA;
+        cost_amp1 += 5.0 * (long long int)navirA * (long long int)navirA * (long long int)navirA;
         cost_amp1 += (long long int)naoccA * (long long int)naoccA * (long long int)naoccA * (long long int)navirA;
         cost_amp1 += (long long int)nQ * (long long int)navirA * (long long int)navirA;
         cost_amp1 += (long long int)navirA * (long long int)ntri_abAA;
@@ -1100,7 +1100,7 @@ void DFOCC::ccsd_t_manager() {
         // Memory: OV^3 + 2*O^2V^2 + 2*V^3 + O^3V + V^2N
         cost_triples_iabc = 0.0;
         cost_triples_iabc = 2.0 * (long long int)naoccA * (long long int)naoccA * (long long int)navirA * (long long int)navirA;
-        cost_triples_iabc += 5.0 * (long long int)naoccA * (long long int)navirA * (long long int)navirA;
+        cost_triples_iabc += 2.0 * (long long int)navirA * (long long int)navirA * (long long int)navirA;
         cost_triples_iabc += (long long int)naoccA * (long long int)naoccA * (long long int)naoccA * (long long int)navirA;
         cost_triples_iabc += (long long int)nQ * (long long int)navirA * (long long int)navirA;
         cost_triples_iabc /= 1024.0 * 1024.0;

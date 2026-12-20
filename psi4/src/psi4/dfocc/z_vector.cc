@@ -199,37 +199,47 @@ void DFOCC::z_vector() {
 void DFOCC::build_rhf_mohess(SharedTensor2d& Aorb_) {
     SharedTensor2d K;
 
-// A(ai,bj) = 2 \delta_{ij} f_ab
-#pragma omp parallel for
-    for (int a = 0; a < nvirA; a++) {
-        for (int i = 0; i < noccA; i++) {
-            int ai = vo_idxAA->get(a, i);
-            for (int b = 0; b < nvirA; b++) {
-                int bi = vo_idxAA->get(b, i);
-                double value = 2.0 * FockA->get(a + noccA, b + noccA);
-                Aorb_->add(ai, bi, value);
+// A(ai,bj) = 2 \delta_{ij} f_ab - 2 \delta_{ab} f_ij
+    {
+        const long int vo = static_cast<long int>(nvirA) * noccA;
+        double *a_d = Aorb_->data();
+        const double *f_d = FockA->data();
+        const long int nmo = FockA->dim2();
+#pragma omp parallel for collapse(2) schedule(static)
+        for (int a = 0; a < nvirA; a++) {
+            for (int i = 0; i < noccA; i++) {
+                double *row = a_d + static_cast<size_t>(a * noccA + i) * vo;
+                const double *fab = f_d + static_cast<size_t>(a + noccA) * nmo + noccA;
+                for (int b = 0; b < nvirA; b++) row[b * noccA + i] += 2.0 * fab[b];
+                const double *fij = f_d + static_cast<size_t>(i) * nmo;
+                for (int j = 0; j < noccA; j++) row[a * noccA + j] -= 2.0 * fij[j];
             }
         }
     }
 
-// A(ai,bj) -= 2 \delta_{ab} f_ij
-#pragma omp parallel for
-    for (int a = 0; a < nvirA; a++) {
-        for (int i = 0; i < noccA; i++) {
-            int ai = vo_idxAA->get(a, i);
-            for (int j = 0; j < noccA; j++) {
-                int aj = vo_idxAA->get(a, j);
-                double value = -2.0 * FockA->get(i, j);
-                Aorb_->add(ai, aj, value);
-            }
-        }
-    }
-
-    // A(ai,bj) += 8(ai|bj) - 2(aj|bi)
+    // A(ai,bj) += 8(ai|bj) - 2(aj|bi) (single fused parallel pass!)
     K = std::make_shared<Tensor2d>("DF_BASIS_SCF MO Ints (VO|VO)", nvirA, noccA, nvirA, noccA);
     tei_vovo_chem_ref_directAA(K);
-    Aorb_->sort(1432, K, -2.0, 1.0);
-    Aorb_->axpy(K, 8.0);
+    {
+        const long int vo = static_cast<long int>(nvirA) * noccA;
+        double *a_d = Aorb_->data();
+        const double *k_d = K->data();
+#pragma omp parallel for collapse(2) schedule(static)
+        for (int a = 0; a < nvirA; a++) {
+            for (int i = 0; i < noccA; i++) {
+                double *a_ai = a_d + static_cast<size_t>(a * noccA + i) * vo;
+                const double *k_ai = k_d + static_cast<size_t>(a * noccA + i) * vo;
+                for (int b = 0; b < nvirA; b++) {
+                    double *a_aib = a_ai + b * noccA;
+                    const double *k_aib = k_ai + b * noccA;
+                    const long int bi = b * noccA + i;
+                    for (int j = 0; j < noccA; j++) {
+                        a_aib[j] += 8.0 * k_aib[j] - 2.0 * k_d[static_cast<size_t>(a * noccA + j) * vo + bi];
+                    }
+                }
+            }
+        }
+    }
     K.reset();
 
     // A(ai,bj) += -2(ij|ab)

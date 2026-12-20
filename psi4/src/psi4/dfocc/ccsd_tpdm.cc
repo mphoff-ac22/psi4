@@ -27,6 +27,9 @@
  */
 
 /** Standard library includes */
+#include <algorithm>
+#include <cstring>
+#include <vector>
 #include "psi4/libqt/qt.h"
 #include "defines.h"
 #include "dfocc.h"
@@ -40,6 +43,12 @@ void DFOCC::ccsd_tpdm() {
     timer_on("tpdm");
     SharedTensor2d T, U, Tau, G, G2, V, X, Y, Z;
     SharedTensor2d Ts, Ta, Vs, Va, S, A, K;
+    SharedTensor2d bQab_tri;  // Loaded ONCE as (nQ, ntri_abAA) and shared by OV and VV blocks
+    SharedTensor2d bQia_loc = bQiaA;  // Reuse in-core bQiaA if present, else load ONCE for OO/OV/VV blocks
+    if (!bQia_loc && wfn_type_ == "DF-CCSD(T)") {
+        bQia_loc = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|IA)", nQ, naoccA, navirA);
+        bQia_loc->read(psio_, PSIF_DFOCC_INTS);
+    }
 
     // if (reference_ == "RESTRICTED") {
 
@@ -114,11 +123,8 @@ void DFOCC::ccsd_tpdm() {
         U = std::make_shared<Tensor2d>("M <JA|IM>", naoccA, navirA, naoccA, naoccA);
         U->sort(2314, T, 1.0, 0.0);
         T.reset();
-        K = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|IA)", nQ, naoccA, navirA);
-        K->read(psio_, PSIF_DFOCC_INTS);
-        G->gemm(false, false, K, U, 1.0, 1.0);
+        G->gemm(false, false, bQia_loc, U, 1.0, 1.0);
         U.reset();
-        K.reset();
     }
 
     // symmetrize
@@ -291,30 +297,65 @@ void DFOCC::ccsd_tpdm() {
         U = std::make_shared<Tensor2d>("M (JB|IA)", naoccA, navirA, naoccA, navirA);
         U->sort(2413, T, 1.0, 0.0);
         T.reset();
-        K = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|IA)", nQ, naoccA, navirA);
-        K->read(psio_, PSIF_DFOCC_INTS);
-        G->gemm(false, false, K, U, 1.0, 1.0);
+        G->gemm(false, false, bQia_loc, U, 1.0, 1.0);
         U.reset();
-        K.reset();
 
-        // G_ia^Q += \sum(bd) b_bd^Q M_iabd
-        U = std::make_shared<Tensor2d>("M[I] <A|BD>", navirA, navirA * navirA);
-        K = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, navirA, navirA);
-        K->read(psio_, PSIF_DFOCC_INTS, true, true);
-        G2 = std::make_shared<Tensor2d>("G[I] (Q|A)", nQ, navirA);
-        for (int i = 0; i < naoccA; i++) {
-            U->myread(psio_, PSIF_DFOCC_MIABC, ((size_t)i * navirA * navirA * navirA) * sizeof(double));
-            G2->gemm(false, true, K, U, 1.0, 0.0);
-            for (int Q = 0; Q < nQ; Q++) {
-                for (int a = 0; a < navirA; a++) {
-                    int ia = ia_idxAA->get(i, a);
-                    G->add(Q, ia, G2->get(Q, a));
+        // G_ia^Q += \sum(bd) b_bd^Q M_iabd = \sum(b>=d) b_tri(Q,bd) * (M_iabd + (b!=d)*M_iadb)
+        // Batched across Bi <= 4 occupied slices -> Bi x fewer DRAM reads of bQab_tri!
+        const long int o = naoccA;
+        const long int v = navirA;
+        const long int vtri = ntri_abAA;
+        const size_t vvv = static_cast<size_t>(v) * v * v;
+        if (!bQab_tri) {
+            bQab_tri = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, ntri_abAA);
+            bQab_tri->read(psio_, PSIF_DFOCC_INTS);
+        }
+        const size_t per_i_b = static_cast<size_t>(v * vtri + nQ * v) * sizeof(double);
+        const size_t b_lim = std::min<size_t>(512UL * 1024UL * 1024UL, static_cast<size_t>(0.10 * static_cast<double>(memory)));
+        const long int Bi = Miabd_cache_ ? std::max<long int>(1L, std::min<long int>(4L, std::min<long int>(o, static_cast<long int>(b_lim / std::max<size_t>(1UL, per_i_b))))) : 1L;
+        if (!Miabd_cache_) {
+            U = std::make_shared<Tensor2d>("M[I] <A|BD>", navirA, navirA * navirA);
+        }
+        std::unique_ptr<double[]> M_sym_p(new double[static_cast<size_t>(Bi * v) * vtri]);
+        std::unique_ptr<double[]> G2_buf_p(new double[static_cast<size_t>(nQ) * Bi * v]);
+        double *M_sym_d = M_sym_p.get();
+        double *G2_buf_d = G2_buf_p.get();
+        double *g_d = G->data();
+        const long int ov = o * v;
+        for (long int i0 = 0; i0 < o; i0 += Bi) {
+            const long int ni = std::min<long int>(Bi, o - i0);
+            const long int niv = ni * v;
+            for (long int il = 0; il < ni; ++il) {
+                const long int i = i0 + il;
+                const double *mi_ptr = nullptr;
+                if (Miabd_cache_) {
+                    mi_ptr = Miabd_cache_.get() + static_cast<size_t>(i) * vvv;
+                } else {
+                    U->myread(psio_, PSIF_DFOCC_MIABC, static_cast<size_t>(i) * vvv * sizeof(double));
+                    mi_ptr = U->data();
                 }
+#pragma omp parallel for schedule(static)
+                for (long int a = 0; a < v; ++a) {
+                    const double *ma = mi_ptr + a * v * v;
+                    double *dst = M_sym_d + (il * v + a) * vtri;
+                    for (long int b = 0; b < v; ++b) {
+                        const long int row_off = b * (b + 1) / 2;
+                        for (long int d = 0; d < b; ++d) {
+                            dst[row_off + d] = ma[b * v + d] + ma[d * v + b];
+                        }
+                        dst[row_off + b] = ma[b * v + b];
+                    }
+                }
+            }
+            C_DGEMM('n', 't', nQ, niv, vtri, 1.0, bQab_tri->data(), vtri, M_sym_d, vtri, 0.0, G2_buf_d, niv);
+#pragma omp parallel for schedule(static)
+            for (int Q = 0; Q < nQ; Q++) {
+                double *gq = g_d + static_cast<size_t>(Q) * ov + static_cast<size_t>(i0) * v;
+                const double *g2q = G2_buf_d + static_cast<size_t>(Q) * niv;
+                for (long int k = 0; k < niv; k++) gq[k] += g2q[k];
             }
         }
         U.reset();
-        K.reset();
-        G2.reset();
     }
 
     // Form overall OV Block
@@ -391,9 +432,11 @@ void DFOCC::ccsd_tpdm() {
     T.reset();
 
     // G_ab^Q += P+(ab) \sum(ef) Vt_aebf b_ef^Q
-    // Read b_ef^Q
-    bQabA = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, navirA, navirA);
-    bQabA->read(psio_, PSIF_DFOCC_INTS, true, true);
+    // Exploits b(Q, e, f) == b(Q, f, e) (2x fewer FLOPs) and b-batching (Bb x fewer DRAM reads of bQab_tri)!
+    if (!bQab_tri) {
+        bQab_tri = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|AB)", nQ, ntri_abAA);
+        bQab_tri->read(psio_, PSIF_DFOCC_INTS);
+    }
 
     // (+)Ut(mn, ae) = 1/2 (Ut_mn^ae + Ut_nm^ae) * (2 - \delta_{mn})
     // (-)Ut(mn, ae) = 1/2 (Ut_mn^ae - Ut_nm^ae) * (2 - \delta_{mn})
@@ -414,114 +457,105 @@ void DFOCC::ccsd_tpdm() {
     Tau = std::make_shared<Tensor2d>("Tau <IJ|AB>", naoccA, naoccA, navirA, navirA);
     Tau->sort(1324, U, 1.0, 0.0);
     U.reset();
-    Vs = std::make_shared<Tensor2d>("(+)Tau[B] (F,M>=N)", navirA, ntri_ijAA);
-    Va = std::make_shared<Tensor2d>("(-)Tau[B] (F,M>=N)", navirA, ntri_ijAA);
-    S = std::make_shared<Tensor2d>("S[B] (F,A>=E)", navirA, ntri_abAA);
-    A = std::make_shared<Tensor2d>("A[B] (F,A>=E)", navirA, ntri_abAA);
-    V = std::make_shared<Tensor2d>("V[B] (A,EF)", navirA, navirA, navirA);
-    X = std::make_shared<Tensor2d>("TPDM[B] (Q|A)", nQ, navirA);
-    // Main loop
-    for (int b = 0; b < navirA; ++b) {
-// does not work!
-/*
-int nf = b+1;
-// Form (+)Tau[b](f, m>=n)
-#pragma omp parallel for
-for(int m = 0 ; m < naoccA; ++m){
-    for(int n = 0 ; n <= m; ++n){
-        int mn2 = index2(m,n);
-        int mn = n + (m * naoccA);
-        int nm = m + (n * naoccA);
-        for(int f = 0 ; f <= b; ++f){
-            int bf = f + (b * navirA);
-            double value1 = 0.5 * ( Tau->get(mn, bf) + Tau->get(nm, bf) );
-            double value2 = 0.5 * ( Tau->get(mn, bf) - Tau->get(nm, bf) );
-            Vs->set(f, mn2, value1);
-            Va->set(f, mn2, value2);
-        }
-    }
-}
+    {
+        const long int o = naoccA;
+        const long int v = navirA;
+        const long int otri = ntri_ijAA;
+        const long int vtri = ntri_abAA;
+        const size_t bb_budget = std::min<size_t>(2048UL * 1024UL * 1024UL, static_cast<size_t>(0.12 * static_cast<double>(memory)));
+        const long int max_bb = std::max<long int>(
+            1L, std::min<long int>(16L, static_cast<long int>(bb_budget / std::max<size_t>(1UL, static_cast<size_t>(3 * v * vtri) * sizeof(double)))));
+        const long int Bb = std::min<long int>(v, max_bb);
 
-// Form S[b](f,a>=e) = \sum(m>=n) (+)Ut(m>=n,a>=e) * Tau[b](f,m>=n)
-S->contract(false, false, nf, ntri_abAA, ntri_ijAA, Vs, Ts, 1.0, 0.0);
-A->contract(false, false, nf, ntri_abAA, ntri_ijAA, Va, Ta, 1.0, 0.0);
+        std::unique_ptr<double[]> Vs_buf(new double[static_cast<size_t>(Bb * v) * otri]);
+        std::unique_ptr<double[]> Va_buf(new double[static_cast<size_t>(Bb * v) * otri]);
+        std::unique_ptr<double[]> S_buf(new double[static_cast<size_t>(Bb * v) * vtri]);
+        std::unique_ptr<double[]> A_buf(new double[static_cast<size_t>(Bb * v) * vtri]);
+        std::unique_ptr<double[]> Vsym_buf(new double[static_cast<size_t>(Bb * v) * vtri]);
+        std::unique_ptr<double[]> X_buf(new double[static_cast<size_t>(nQ) * Bb * v]);
 
-// Form V[b](a,ef)
-#pragma omp parallel for
-for(int a = 0 ; a < navirA; ++a){
-    for(int e = 0 ; e < navirA; ++e){
-        int ae = index2(a,e);
-        for(int f = 0 ; f <= b; ++f){
-            int ef = ab_idxAA->get(e,f);
-            int perm1 = ( a > e ) ? 1 : -1;
-            int perm2 = ( b > f ) ? 1 : -1;
-            int perm3 = ( b != f) ? 2 : 1;
-            double value = S->get(f,ae) + (perm1 * perm2 * A->get(f,ae));
-            value *= perm3;
-            V->set(a, ef, value);
-        }
-    }
-}
-*/
-// Does not work!
+        const double *tau_d = Tau->data();
+        const double *ts_d = Ts->data();
+        const double *ta_d = Ta->data();
+        double *g_d = G->data();
+        const long int vv = v * v;
 
-// Form (+)Tau[b](f, m>=n)
-#pragma omp parallel for
-        for (int m = 0; m < naoccA; ++m) {
-            for (int n = 0; n <= m; ++n) {
-                int mn2 = index2(m, n);
-                int mn = n + (m * naoccA);
-                int nm = m + (n * naoccA);
-                for (int f = 0; f < navirA; ++f) {
-                    int bf = f + (b * navirA);
-                    double value1 = 0.5 * (Tau->get(mn, bf) + Tau->get(nm, bf));
-                    double value2 = 0.5 * (Tau->get(mn, bf) - Tau->get(nm, bf));
-                    Vs->set(f, mn2, value1);
-                    Va->set(f, mn2, value2);
+        for (long int b0 = 0; b0 < v; b0 += Bb) {
+            const long int nb = std::min<long int>(Bb, v - b0);
+            const long int nbv = nb * v;
+
+            // Pack Vs_buf[bl*v + f, m>=n] and Va_buf[bl*v + f, m>=n]
+#pragma omp parallel for collapse(2) schedule(static)
+            for (long int bl = 0; bl < nb; ++bl) {
+                for (long int f = 0; f < v; ++f) {
+                    const long int bf = (b0 + bl) * v + f;
+                    double *vs_row = Vs_buf.get() + (bl * v + f) * otri;
+                    double *va_row = Va_buf.get() + (bl * v + f) * otri;
+                    long int mn2 = 0;
+                    for (long int m = 0; m < o; ++m) {
+                        for (long int n = 0; n <= m; ++n, ++mn2) {
+                            const double t1 = tau_d[(m * o + n) * vv + bf];
+                            const double t2 = tau_d[(n * o + m) * vv + bf];
+                            vs_row[mn2] = 0.5 * (t1 + t2);
+                            va_row[mn2] = 0.5 * (t1 - t2);
+                        }
+                    }
                 }
             }
-        }
 
-        // Form S[b](f,a>=e) = \sum(m>=n) (+)Ut(m>=n,a>=e) * Tau[b](f,m>=n)
-        S->contract(false, false, navirA, ntri_abAA, ntri_ijAA, Vs, Ts, 1.0, 0.0);
-        A->contract(false, false, navirA, ntri_abAA, ntri_ijAA, Va, Ta, 1.0, 0.0);
+            // Batched S_buf(nb*v, vtri) = Vs_buf(nb*v, otri) * Ts(otri, vtri)
+            C_DGEMM('n', 'n', nbv, vtri, otri, 1.0, Vs_buf.get(), otri, const_cast<double *>(ts_d), vtri, 0.0,
+                    S_buf.get(), vtri);
+            C_DGEMM('n', 'n', nbv, vtri, otri, 1.0, Va_buf.get(), otri, const_cast<double *>(ta_d), vtri, 0.0,
+                    A_buf.get(), vtri);
 
-// Form V[b](a,ef)
-#pragma omp parallel for
-        for (int a = 0; a < navirA; ++a) {
-            for (int e = 0; e < navirA; ++e) {
-                int ae = index2(a, e);
-                for (int f = 0; f < navirA; ++f) {
-                    int ef = ab_idxAA->get(e, f);
-                    int perm1 = (a > e) ? 1 : -1;
-                    double value = S->get(f, ae) + (perm1 * A->get(f, ae));
-                    V->set(a, ef, value);
+            // Pack symmetric Vsym_buf[bl*v + a, e>=f] = V[b](a, e, f) + (e != f) * V[b](a, f, e)
+#pragma omp parallel for collapse(2) schedule(static)
+            for (long int bl = 0; bl < nb; ++bl) {
+                for (long int a = 0; a < v; ++a) {
+                    const double *sb = S_buf.get() + bl * v * vtri;
+                    const double *ab = A_buf.get() + bl * v * vtri;
+                    double *vrow = Vsym_buf.get() + (bl * v + a) * vtri;
+                    for (long int e = 0; e < v; ++e) {
+                        const long int ae = (a >= e) ? (a * (a + 1) / 2 + e) : (e * (e + 1) / 2 + a);
+                        const double p_ae = (a > e) ? 1.0 : -1.0;
+                        const double *sb_e = sb + e * vtri;
+                        const double *ab_e = ab + e * vtri;
+                        const long int ef_off = e * (e + 1) / 2;
+                        for (long int f = 0; f < e; ++f) {
+                            const long int af = (a >= f) ? (a * (a + 1) / 2 + f) : (f * (f + 1) / 2 + a);
+                            const double p_af = (a > f) ? 1.0 : -1.0;
+                            const double v_ef = sb[f * vtri + ae] + p_ae * ab[f * vtri + ae];
+                            const double v_fe = sb_e[af] + p_af * ab_e[af];
+                            vrow[ef_off + f] = v_ef + v_fe;
+                        }
+                        vrow[ef_off + e] = sb_e[ae] + p_ae * ab_e[ae];
+                    }
                 }
             }
-        }
 
-        // G2[b](Q,a) = \sum(ef) b(Q,ef) * V[b](a,ef)
-        X->gemm(false, true, bQabA, V, 1.0, 0.0);
+            // X_buf(nQ, nb*v) = bQab_tri(nQ, vtri) * Vsym_buf(nb*v, vtri)^T  (2x fewer FLOPs + Bb x fewer DRAM reads!)
+            C_DGEMM('n', 't', nQ, nbv, vtri, 1.0, bQab_tri->data(), vtri, Vsym_buf.get(), vtri, 0.0, X_buf.get(),
+                    nbv);
 
-// Form G2
-#pragma omp parallel for
-        for (int Q = 0; Q < nQ; ++Q) {
-            for (int a = 0; a < navirA; ++a) {
-                int ab = ab_idxAA->get(a, b);
-                G->add(Q, ab, X->get(Q, a));
+#pragma omp parallel for schedule(static)
+            for (int Q = 0; Q < nQ; ++Q) {
+                double *gq = g_d + static_cast<size_t>(Q) * vv;
+                const double *xq = X_buf.get() + static_cast<size_t>(Q) * nbv;
+                for (long int bl = 0; bl < nb; ++bl) {
+                    const long int b = b0 + bl;
+                    const double *xqb = xq + bl * v;
+                    for (long int a = 0; a < v; ++a) {
+                        gq[a * v + b] += xqb[a];
+                    }
+                }
             }
         }
     }
     Tau.reset();
     Ts.reset();
     Ta.reset();
-    Vs.reset();
-    Va.reset();
-    S.reset();
-    A.reset();
-    X.reset();
-    V.reset();
-    bQabA.reset();
+    bQab_tri.reset();
 
     /*
     // Read Tau
@@ -556,26 +590,43 @@ for(int a = 0 ; a < navirA; ++a){
     // T3 contribution
     if (wfn_type_ == "DF-CCSD(T)") {
         // G_ab^Q += P+(ab) \sum(ic) b_ic^Q M_icab
-        U = std::make_shared<Tensor2d>("M[I] <A|BD>", navirA, navirA * navirA);
-        K = std::make_shared<Tensor2d>("DF_BASIS_CC B (Q|IA)", nQ, naoccA, navirA);
-        K->read(psio_, PSIF_DFOCC_INTS);
-        T = std::make_shared<Tensor2d>("B[I] (Q|A)", nQ, navirA);
-        for (int i = 0; i < naoccA; i++) {
-            U->myread(psio_, PSIF_DFOCC_MIABC, ((size_t)i * navirA * navirA * navirA) * sizeof(double));
-            for (int Q = 0; Q < nQ; Q++) {
-                for (int c = 0; c < navirA; c++) {
-                    int ic = ia_idxAA->get(i, c);
-                    T->set(Q, c, K->get(Q, ic));
+        const long int v = navirA;
+        const size_t vv = static_cast<size_t>(v) * v;
+        const size_t vvv = vv * v;
+        if (Miabd_cache_) {
+            // Single big C_DGEMM across ALL i*c at once: G(nQ, v^2) += bQia(nQ, o*v) * Miabd_cache_(o*v, v^2)!
+            C_DGEMM('n', 'n', nQ, static_cast<long int>(vv), static_cast<long int>(naoccA) * v, 1.0, bQia_loc->data(),
+                    static_cast<long int>(naoccA) * v, Miabd_cache_.get(), static_cast<long int>(vv), 1.0, G->data(),
+                    static_cast<long int>(vv));
+        } else {
+            U = std::make_shared<Tensor2d>("M[I] <A|BD>", navirA, navirA * navirA);
+            T = std::make_shared<Tensor2d>("B[I] (Q|A)", nQ, navirA);
+            const double *k_d = bQia_loc->data();
+            double *t_d = T->data();
+            const long int ov = static_cast<long int>(naoccA) * v;
+            for (int i = 0; i < naoccA; i++) {
+                U->myread(psio_, PSIF_DFOCC_MIABC, static_cast<size_t>(i) * vvv * sizeof(double));
+#pragma omp parallel for schedule(static)
+                for (int Q = 0; Q < nQ; Q++) {
+                    std::memcpy(t_d + static_cast<size_t>(Q) * v,
+                                k_d + static_cast<size_t>(Q) * ov + static_cast<size_t>(i) * v,
+                                static_cast<size_t>(v) * sizeof(double));
                 }
+                C_DGEMM('n', 'n', nQ, static_cast<long int>(vv), v, 1.0, t_d, v, U->data(), static_cast<long int>(vv),
+                        1.0, G->data(), static_cast<long int>(vv));
             }
-            G->gemm(false, false, T, U, 1.0, 1.0);
+            U.reset();
+            T.reset();
         }
-        U.reset();
-        K.reset();
-        T.reset();
+        bQia_loc.reset();
     }
-    // Delete the M_iabd file
-    remove_binary_file(PSIF_DFOCC_MIABC);
+    // Release Miabd_cache_ or delete disk file
+    if (Miabd_cache_) {
+        Miabd_cache_.reset();
+        Miabd_cache_size_ = 0;
+    } else {
+        remove_binary_file(PSIF_DFOCC_MIABC);
+    }
 
     // symmetrize
     // G->print();

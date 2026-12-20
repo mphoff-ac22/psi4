@@ -190,15 +190,25 @@ void DFOCC::ccsdl_iterations() {
     conver = 1;  // Assuming that the iterations will converge
     EccsdL_old = Eccsd;
 
-    // DIIS
+    // DIIS (use fast OpenMP in-core DIIS when vectors fit in <= 25% of memory, else DIISManager OnDisk)
+    ccsdl_fast_diis_.clear();
     if (do_diis_ == 1) {
         if (reference_ == "RESTRICTED") {
-            Matrix L2("L2", naoccA * navirA, naoccA * navirA);
-            Matrix L1("L1", naoccA, navirA);
-            ccsdlDiisManager = std::make_shared<DIISManager>(
-                cc_maxdiis_, "CCSDL DIIS L Amps", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
-            ccsdlDiisManager->set_error_vector_size(L2, L1);
-            ccsdlDiisManager->set_vector_size(L2, L1);
+            const size_t ov = static_cast<size_t>(naoccA) * navirA;
+            const size_t n_l2 = ov * ov;
+            const size_t n_l1 = ov;
+            const size_t diis_bytes = 2UL * static_cast<size_t>(cc_maxdiis_) * (n_l2 + n_l1) * sizeof(double);
+            if (diis_bytes <= static_cast<size_t>(0.25 * static_cast<double>(memory))) {
+                ccsdl_fast_diis_.init(cc_maxdiis_, n_l2, n_l1);
+            } else {
+                Matrix L2("L2", naoccA * navirA, naoccA * navirA);
+                Matrix L1("L1", naoccA, navirA);
+                ccsdlDiisManager = std::make_shared<DIISManager>(
+                    cc_maxdiis_, "CCSDL DIIS L Amps", DIISManager::RemovalPolicy::LargestError,
+                    DIISManager::StoragePolicy::OnDisk);
+                ccsdlDiisManager->set_error_vector_size(L2, L1);
+                ccsdlDiisManager->set_vector_size(L2, L1);
+            }
         }
         else if (reference_ == "UNRESTRICTED") {
             //=== BEGIN DFUCCSD ===
@@ -267,7 +277,33 @@ void DFOCC::ccsdl_iterations() {
     }
 
     // delete
-    if (do_diis_ == 1) ccsdlDiisManager->delete_diis_file();
+    if (do_diis_ == 1) {
+        if (ccsdl_fast_diis_.enabled)
+            ccsdl_fast_diis_.clear();
+        else if (ccsdlDiisManager)
+            ccsdlDiisManager->delete_diis_file();
+    }
+
+    // Release CCSD/CCSDL caches
+    J_iajb_cache_.reset();
+    Vpm_abef_cache_.reset();
+    Vpm_abef_cache_size_ = 0;
+    Vp_abef_diag_.clear();
+    Vp_abef_diag_.shrink_to_fit();
+    Vm_abef_diag_.clear();
+    Vm_abef_diag_.shrink_to_fit();
+    vpm_tp_buf_.clear();
+    vpm_tp_buf_.shrink_to_fit();
+    vpm_tm_buf_.clear();
+    vpm_tm_buf_.shrink_to_fit();
+    vpm_s_buf_.clear();
+    vpm_s_buf_.shrink_to_fit();
+    vpm_a_buf_.clear();
+    vpm_a_buf_.shrink_to_fit();
+    I_meab_cache_.reset();
+    I_meab_cache_size_ = 0;
+    lijme_cache_tried_ = false;
+    Tensor2d::clear_slab_pool();
 
     // For GRAD
     if (reference_ == "RESTRICTED") {

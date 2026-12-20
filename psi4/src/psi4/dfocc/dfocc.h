@@ -930,6 +930,44 @@ class DFOCC : public Wavefunction {
     bool t2_incore;
     bool do_ppl_hm;
     bool do_triples_hm;
+    SharedTensor2d J_iajb_cache_;
+    SharedTensor2d J_abef_cache_;
+    std::unique_ptr<double[]> Vpm_abef_cache_;
+    size_t Vpm_abef_cache_size_ = 0;
+    std::vector<double> Vp_abef_diag_;
+    std::vector<double> Vm_abef_diag_;
+    std::vector<double> vpm_tp_buf_, vpm_tm_buf_, vpm_s_buf_, vpm_a_buf_;
+    std::unique_ptr<double[]> Vs_amef_cache_;
+    std::unique_ptr<double[]> Va_amef_cache_;
+    size_t Vs_amef_cache_size_ = 0;
+    bool wijam_cache_tried_ = false;
+    std::unique_ptr<double[]> I_meab_cache_;
+    size_t I_meab_cache_size_ = 0;
+    bool lijme_cache_tried_ = false;
+    std::unique_ptr<double[]> Miabd_cache_;
+    size_t Miabd_cache_size_ = 0;
+    SharedTensor2d J_abef_AA_cache_;
+    SharedTensor2d J_abef_BB_cache_;
+    struct FastInCoreDiis {
+        bool enabled = false;
+        int max_vecs = 0;
+        int n_vecs = 0;
+        size_t n_t2 = 0;
+        size_t n_t1 = 0;
+        std::vector<std::unique_ptr<double[]>> vecs;
+        std::vector<std::unique_ptr<double[]>> errs;
+        std::vector<double> B;
+
+        void init(int mv, size_t nt2, size_t nt1);
+        int prepare_slot(double **v_t2, double **v_t1, double **e_t2, double **e_t1);
+        void update_and_extrapolate(int slot, int min_vecs, double *t2_ptr, double *t1_ptr);
+        void clear();
+    };
+    FastInCoreDiis ccsd_fast_diis_;
+    FastInCoreDiis ccsdl_fast_diis_;
+    void build_vpm_abef_cache();
+    void contract_vpm_abef(const double *amp_d, double *res_d);
+    void ccsd_canonic_triples_tiled();
 
     double **C_pitzerA;
     double **C_pitzerB;

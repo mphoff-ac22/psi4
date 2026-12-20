@@ -55,8 +55,13 @@ std::tuple<double, double, SharedMatrix, SharedMatrix> DFCoupledCluster::Compute
     double ssenergy = 0.0;
     double osenergy = 0.0;
 
-    // df (ia|bj) formerly E2klcd
-    F_DGEMM('n', 't', o * v, o * v, nQ, 1.0, Qov, o * v, Qov, o * v, 0.0, integrals, o * v);
+    // df (ia|bj) formerly E2klcd — reuse cached E2iajb_buf_ if available
+    double* iajb_ptr = integrals;
+    if (e2iajb_in_core_ && !E2iajb_buf_.empty()) {
+        iajb_ptr = E2iajb_buf_.data();
+    } else {
+        F_DGEMM('n', 't', o * v, o * v, nQ, 1.0, Qov, o * v, Qov, o * v, 0.0, integrals, o * v);
+    }
 
     if (t2_on_disk) {
         auto psio = std::make_shared<PSIO>();
@@ -69,32 +74,41 @@ std::tuple<double, double, SharedMatrix, SharedMatrix> DFCoupledCluster::Compute
     auto matAA = std::make_shared<Matrix>(name + " Alpha-Alpha Pair Energies", o, o);
     auto matAB = std::make_shared<Matrix>(name + " Alpha-Beta Pair Energies", o, o);
 
-    // The sum over i, j gives the "Coulomb-like" part of the (i, j) energy and the "Exchnge-like"
-    // part of the (j, i) pair energy. For this reason, we need sum over both i, j and also add to the
-    // i, j and j, i pair energies.
-    for (int64_t i = 0; i < o; i++) {
-        for (int64_t j = 0; j < o; j++) {
-            double pair_os = 0;
-            double pair_ss = 0;
-            for (int64_t a = 0; a < v; a++) {
-                for (int64_t b = 0; b < v; b++) {
-                    int64_t ijab = a * v * o * o + b * o * o + i * o + j;
-                    int64_t iajb = i * v * v * o + a * v * o + j * v + b;
-                    int64_t jaib = iajb + (i - j) * v * (1 - v * o);
+    std::vector<double> pair_os_mat(o * o, 0.0);
+    std::vector<double> pair_ss_mat(o * o, 0.0);
 
-                    pair_os += integrals[iajb] * (tb[ijab] + t1[a * o + i] * t1[b * o + j]);
-                    pair_ss += integrals[iajb] * (tb[ijab] - tb[b * o * o * v + a * o * o + i * o + j]);
-                    pair_ss += integrals[iajb] *
-                                (t1[a * o + i] * t1[b * o + j] - t1[b * o + i] * t1[a * o + j]);
+#pragma omp parallel for schedule(static) collapse(2) reduction(+ : osenergy, ssenergy)
+    for (long int i = 0; i < o; i++) {
+        for (long int j = 0; j < o; j++) {
+            double pair_os = 0.0;
+            double pair_ss = 0.0;
+            for (long int a = 0; a < v; a++) {
+                const double tai = t1[a * o + i];
+                const double taj = t1[a * o + j];
+                const double* int_ia_j = iajb_ptr + (i * v + a) * o * v + j * v;
+                for (long int b = 0; b < v; b++) {
+                    const double val = int_ia_j[b];
+                    const double t_abij = tb[a * v * o * o + b * o * o + i * o + j];
+                    const double t_baij = tb[b * v * o * o + a * o * o + i * o + j];
+                    const double tbi = t1[b * o + i];
+                    const double tbj = t1[b * o + j];
+                    pair_os += val * (t_abij + tai * tbj);
+                    pair_ss += val * (t_abij - t_baij + tai * tbj - tbi * taj);
                 }
             }
+            pair_os_mat[i * o + j] = pair_os;
+            pair_ss_mat[i * o + j] = pair_ss;
             osenergy += pair_os;
             ssenergy += pair_ss;
-            matAA->add(i, j, pair_ss);
-            matAB->add(i, j, pair_os);
+        }
+    }
+    for (long int i = 0; i < o; i++) {
+        for (long int j = 0; j < o; j++) {
+            matAA->add(i, j, pair_ss_mat[i * o + j]);
+            matAB->add(i, j, pair_os_mat[i * o + j]);
             if (i != j) {
-                matAA->add(j, i, pair_ss);
-                matAB->add(j, i, pair_os);
+                matAA->add(j, i, pair_ss_mat[i * o + j]);
+                matAB->add(j, i, pair_os_mat[i * o + j]);
             }
         }
     }
